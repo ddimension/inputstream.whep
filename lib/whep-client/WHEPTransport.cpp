@@ -727,6 +727,13 @@ struct WHEPTransport::Track
   std::map<int64_t, NackState> nacks; ///< requested sequence numbers (extended)
   std::set<int64_t> givenUp; ///< skipped sequence numbers: a late arrival tells the buffer is too small
   int64_t waitUs = 60000; ///< adaptive reorder buffer: how long a gap is waited for
+  // inter-arrival jitter (RFC 3550 style: change of the transit time between consecutive in-order packets)
+  bool jHave = false;
+  uint32_t jLastTs = 0;
+  uint16_t jNextSeq = 0;
+  int64_t jTsExt = 0, jPrevTransit = 0;
+  std::vector<int32_t> jSamples; ///< |D| in us, one window
+  int64_t dynMinUs = 0; ///< wait the jitter asks for (lower bound of waitUs)
   int64_t rttUs = 20000; ///< NACK -> retransmit round trip (smoothed)
   uint64_t delivered = 0;
   bool disc = false;
@@ -871,7 +878,7 @@ void WHEPTransport::InitTracks()
   m_video->codec = m_sessionVideo;
   m_video->clock = 90000;
   m_video->st = &m_stats.video;
-  m_video->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+  m_video->waitUs = int64_t(std::max(m_cfg.reorderWaitMs, m_cfg.reorderInitMs)) * 1000;
   m_mpv.reset();
   m_mp2t.reset();
   m_data.reset(new DataCtx);
@@ -884,7 +891,7 @@ void WHEPTransport::InitTracks()
     m_mpv->codec = Codec::Mpeg2;
     m_mpv->clock = 90000;
     m_mpv->st = &m_stats.mpv;
-    m_mpv->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+    m_mpv->waitUs = int64_t(std::max(m_cfg.reorderWaitMs, m_cfg.reorderInitMs)) * 1000;
     m_mpv->mid = "mpv";
   }
   if (!m_cfg.generic && m_cfg.offerMp2t)
@@ -894,7 +901,7 @@ void WHEPTransport::InitTracks()
     m_mp2t->codec = Codec::Unknown;
     m_mp2t->clock = 90000;
     m_mp2t->st = &m_stats.mp2t;
-    m_mp2t->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+    m_mp2t->waitUs = int64_t(std::max(m_cfg.reorderWaitMs, m_cfg.reorderInitMs)) * 1000;
     m_mp2t->mid = "mp2t";
   }
   m_audioTrks.clear();
@@ -904,7 +911,7 @@ void WHEPTransport::InitTracks()
   m_audio->codec = Codec::Opus;
   m_audio->clock = 48000;
   m_audio->st = &m_stats.audio;
-  m_audio->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+  m_audio->waitUs = int64_t(std::max(m_cfg.reorderWaitMs, m_cfg.reorderInitMs)) * 1000;
   m_audio->mid = "audio";
   m_stats = Stats();
   m_prevStats = Stats();
@@ -3545,7 +3552,7 @@ void WHEPTransport::HandleOffer(const std::string& sdp)
       nt->codec = Codec::Opus;
       nt->clock = 48000;
       nt->st = &m_stats.audio;
-      nt->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+      nt->waitUs = int64_t(std::max(m_cfg.reorderWaitMs, m_cfg.reorderInitMs)) * 1000;
       nt->mid = mid;
       m_audioTrks.push_back(nt);
     }
@@ -4527,10 +4534,10 @@ void WHEPTransport::LogStats(int64_t now)
     char b[256];
     snprintf(b, sizeof(b),
              " %s: rx %" PRIu64 " lost %" PRIu64 " recovered(nack) %" PRIu64 " reordered %" PRIu64 " dup %" PRIu64
-             " late %" PRIu64 " nack-sent %" PRIu64 " drop-units %" PRIu64 " pli %" PRIu64 " jitter-buf %d ms;",
+             " late %" PRIu64 " nack-sent %" PRIu64 " drop-units %" PRIu64 " pli %" PRIu64 " jitter-buf %d ms (p99 jitter %d ms);",
              n, c.rtpPackets - p.rtpPackets, c.lost - p.lost, c.retransmitsReceived - p.retransmitsReceived,
              c.reorderedRecovered - p.reorderedRecovered, c.dups - p.dups, c.lateDropped - p.lateDropped,
-             c.nackSent - p.nackSent, c.droppedUnits - p.droppedUnits, c.pliSent - p.pliSent, c.waitMs);
+             c.nackSent - p.nackSent, c.droppedUnits - p.droppedUnits, c.pliSent - p.pliSent, c.waitMs, c.jitterMs);
     return std::string(b);
   };
   Log(LOG_INFO, "rx stats (last 60 s):" + line("video", m_stats.video, m_prevStats.video) +
@@ -4755,6 +4762,31 @@ void WHEPTransport::PushRtp(Track& t, RtpPacket&& p, OutBox& out, int64_t now)
   StreamStats& st = *t.st;
   st.rtpPackets++;
   st.rtpBytes += p.payload.size();
+  // jitter: only in-order packets, one sample per RTP timestamp (a video frame arrives in several packets)
+  if (t.jHave && p.seq == t.jNextSeq)
+  {
+    if (p.ts != t.jLastTs)
+    {
+      t.jTsExt += static_cast<int32_t>(p.ts - t.jLastTs);
+      t.jLastTs = p.ts;
+      const int64_t transit = now - t.jTsExt * 1000000 / std::max(1, t.clock);
+      const int64_t d = std::llabs(transit - t.jPrevTransit);
+      t.jPrevTransit = transit;
+      t.jSamples.push_back(static_cast<int32_t>(std::min<int64_t>(d, 2000000)));
+      if (t.jSamples.size() >= 400)
+        UpdateJitterWait(t);
+    }
+    t.jNextSeq = static_cast<uint16_t>(p.seq + 1);
+  }
+  else
+  {
+    t.jHave = true;
+    t.jLastTs = p.ts;
+    t.jTsExt = 0;
+    t.jPrevTransit = now;
+    t.jSamples.clear();
+    t.jNextSeq = static_cast<uint16_t>(p.seq + 1);
+  }
   if (!t.firstArrival)
     t.firstArrival = now;
   if (&t == m_video.get() && !m_video->keyWaitSince)
@@ -4817,10 +4849,30 @@ void WHEPTransport::PushRtp(Track& t, RtpPacket&& p, OutBox& out, int64_t now)
   DrainTrack(t, out, now);
 }
 
+// The reorder buffer has to cover what a retransmission costs (first NACK delay + round trip) plus the
+// arrival jitter, otherwise a gap is given up while its packet is still on the way. The jitter is the p99 of
+// the transit time changes of a window of packets; the wait follows it up at once and down slowly.
+void WHEPTransport::UpdateJitterWait(Track& t)
+{
+  auto& v = t.jSamples;
+  const size_t k = std::min(v.size() - 1, v.size() * 99 / 100);
+  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k), v.end());
+  const int64_t p99 = v[k];
+  v.clear();
+  int64_t target = int64_t(m_cfg.nackDelayMs) * 1000 + t.rttUs + p99;
+  target = std::min<int64_t>(std::max<int64_t>(target, int64_t(m_cfg.reorderWaitMs) * 1000),
+                             int64_t(m_cfg.reorderMaxMs) * 1000);
+  t.dynMinUs = target > t.dynMinUs ? target : t.dynMinUs - (t.dynMinUs - target) / 8;
+  t.st->jitterMs = static_cast<int>(p99 / 1000);
+}
+
 void WHEPTransport::DrainTrack(Track& t, OutBox& out, int64_t now)
 {
   StreamStats& st = *t.st;
-  const int64_t minWait = int64_t(m_cfg.reorderWaitMs) * 1000;
+  const int64_t minWait = std::min<int64_t>(std::max<int64_t>(int64_t(m_cfg.reorderWaitMs) * 1000, t.dynMinUs),
+                                            int64_t(m_cfg.reorderMaxMs) * 1000);
+  if (t.waitUs < minWait)
+    t.waitUs = minWait;
   for (;;)
   {
     while (!t.buf.empty() && t.buf.begin()->first == t.nextExt)

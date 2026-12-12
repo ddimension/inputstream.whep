@@ -1,3 +1,6 @@
+v1.6.0
+- Adaptive reorder / retransmission wait: instead of a fixed 60 ms start value the wait of a gap (NACK recovery) follows the measured inter-arrival jitter (p99 of the transit time changes per window of 400 packets, plus first-NACK delay and round trip), between 40 and 300 ms (was 60..200 ms, grown only by late arrivals). Fewer packets given up under network jitter. The rx stats log line shows the p99 jitter
+
 v1.5.0
 - New listitem property bandwidth_adaptation (default true): false opts out of the server's bandwidth adaptation (no transport-cc extension / feedback and no goog-remb in offers and answers, no TWCC / REMB feedback sent; NACK and PLI stay)
 

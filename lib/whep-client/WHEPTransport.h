@@ -284,9 +284,10 @@ struct Config
   bool audioPassthrough = true; ///< offer MPA/AC3/EAC3/AAC/LATM besides Opus
   bool encryptMedia = true; ///< false: ask for SRTP_NULL_SHA1_80 (retry encrypted if the server refuses)
   int nackDelayMs = 25; ///< wait for reordering before the first NACK
-  int reorderMaxMs = 200; ///< upper bound of the adaptive reorder buffer
+  int reorderMaxMs = 300; ///< upper bound of the adaptive reorder buffer
   int gatherTimeoutMs = 1000;
-  int reorderWaitMs = 60; ///< initial/minimum time a gap is waited for (NACK) before it is skipped; adapts up to reorderMaxMs
+  int reorderWaitMs = 40; ///< minimum time a gap is waited for (NACK) before it is skipped
+  int reorderInitMs = 60; ///< initial wait; then it follows the measured jitter (p99) and the late arrivals, between reorderWaitMs and reorderMaxMs
   /// Polled while the transport waits (HTTP, connection, control replies): true ends the wait early (the
   /// caller is being closed or aborted). The failed operation reports an error as for a timeout.
   std::function<bool()> cancel;
@@ -314,6 +315,7 @@ struct StreamStats
   uint64_t dups = 0; ///< duplicate packets
   uint64_t lateDropped = 0; ///< arrived after the gap had been given up
   int waitMs = 0; ///< current reorder buffer wait
+  int jitterMs = 0; ///< p99 of the inter-arrival jitter of the last window
   uint64_t units = 0; ///< access units / opus packets delivered
   uint64_t droppedUnits = 0; ///< damaged or waiting-for-keyframe access units
   uint64_t keyframes = 0;
@@ -499,6 +501,7 @@ private:
 
   void PushRtp(Track& t, RtpPacket&& p, OutBox& out, int64_t now);
   void DrainTrack(Track& t, OutBox& out, int64_t now);
+  void UpdateJitterWait(Track& t);
   void DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, int64_t now);
   void DepacketizeVideo(Track& t, RtpPacket& p, int64_t ext, bool disc, OutBox& out, int64_t now);
   void OnNal(Track& t, size_t nalStart, size_t nalLen);
