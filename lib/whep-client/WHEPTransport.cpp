@@ -2271,6 +2271,22 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
       else if (c == "noidr")
         q += "&h264_idr_rewrite=0";
     }
+    if (!m_cfg.profile.empty())
+    {
+      std::string enc;
+      for (unsigned char ch : m_cfg.profile)
+      {
+        if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+          enc += static_cast<char>(ch);
+        else
+        {
+          char b[4];
+          snprintf(b, sizeof(b), "%%%02X", ch);
+          enc += b;
+        }
+      }
+      q += "&profile=" + enc;
+    }
     if (!q.empty())
       path += "?" + q.substr(1);
   }
@@ -3611,6 +3627,34 @@ void WHEPTransport::OnControl(const std::string& text)
     // an epoch in the tune reply is known before the first media of that channel
     if (j.Get("epoch") && j.Get("channel"))
       NewEpoch(static_cast<uint32_t>(j.Num_("epoch")));
+  }
+  else if (type == "signal")
+  {
+    SignalEvent s;
+    s.snr = static_cast<int>(j.Num_("snr", -2));
+    s.snrScale = static_cast<int>(j.Num_("snr_scale", 0));
+    s.signal = static_cast<int>(j.Num_("signal", -2));
+    s.signalScale = static_cast<int>(j.Num_("signal_scale", 0));
+    s.ber = static_cast<int>(j.Num_("ber", -2));
+    s.unc = static_cast<int>(j.Num_("unc", -2));
+    if (m_onSignal)
+      m_onSignal(s);
+  }
+  else if (type == "descramble")
+  {
+    DescrambleEvent d;
+    d.epoch = static_cast<uint32_t>(j.Num_("epoch", 0));
+    d.pid = static_cast<int>(j.Num_("pid", 0));
+    d.caid = static_cast<int>(j.Num_("caid", 0));
+    d.provid = static_cast<int>(j.Num_("provid", 0));
+    d.ecmtime = static_cast<int>(j.Num_("ecmtime", 0));
+    d.hops = static_cast<int>(j.Num_("hops", 0));
+    d.cardsystem = j.Str_("cardsystem");
+    d.reader = j.Str_("reader");
+    d.from = j.Str_("from");
+    d.protocol = j.Str_("protocol");
+    if (m_onDescramble)
+      m_onDescramble(d);
   }
   else if (type == "start")
   {

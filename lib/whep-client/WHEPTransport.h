@@ -148,6 +148,21 @@ struct StartEvent
   int64_t recordingDurationMs = 0;
 };
 
+/// Server "signal" event (tvheadend signal_status_t): value -2 = not available; scale 1 = relative (0..65535 = 0..100 %),
+/// 2 = dB * 1000, 0 = unknown. Rate limited by the server to one event per 2 s.
+struct SignalEvent
+{
+  int snr = -2, snrScale = 0, signal = -2, signalScale = 0, ber = -2, unc = -2;
+};
+
+/// Server "descramble" event (what HTSP descrambleInfo carries); ecmtime in milliseconds, 0 caid / ecmtime = no key
+struct DescrambleEvent
+{
+  uint32_t epoch = 0;
+  int pid = 0, caid = 0, provid = 0, ecmtime = 0, hops = 0;
+  std::string cardsystem, reader, from, protocol;
+};
+
 /// Timeshift state, positions in the 90 kHz ticks of the emitted EsPacket::dts timeline
 struct TimeshiftInfo
 {
@@ -214,6 +229,8 @@ struct Config
   /// Decide per audio m-line of the server's offer whether the answer takes it (overrides audioAllTracks). All
   /// m-lines stay listed in the track set (AudioStream::accepted tells). Called from the negotiation thread.
   std::function<bool(const AudioStream&)> audioAccept;
+  /// tvheadend stream profile of the POST (?profile=) ("" / "auto": the server chooses by the offer)
+  std::string profile;
   bool channelPost = false; ///< POST /whep/channel/<ch> (first channel) instead of POST /whep/session + tune
   std::vector<std::string> caps{"bframes", "noidr", "audio-passthrough", "audio-tracks", "timeshift"};
   /// announce "renegotiation": the server then offers one audio m-line per audio stream (SDP offer/answer over the
@@ -287,10 +304,15 @@ public:
   /// Called from the control / negotiation thread, tracks best first.
   using AudioSetCb = std::function<void(const std::vector<AudioStream>&)>;
   using LogCb = std::function<void(int level, const std::string& msg)>; // 0 error .. 3 debug
+  using SignalCb = std::function<void(const SignalEvent&)>;
+  using DescrambleCb = std::function<void(const DescrambleEvent&)>;
 
   void SetPacketCallback(PacketCb cb) { m_onPacket = std::move(cb); }
   void SetStartCallback(StartCb cb) { m_onStart = std::move(cb); }
   void SetStopCallback(StopCb cb) { m_onStop = std::move(cb); }
+  /// tvheadend control channel events "signal" / "descramble" (called from the control thread)
+  void SetSignalCallback(SignalCb cb) { m_onSignal = std::move(cb); }
+  void SetDescrambleCallback(DescrambleCb cb) { m_onDescramble = std::move(cb); }
   void SetLogCallback(LogCb cb) { m_log = std::move(cb); }
   void SetAudioSetCallback(AudioSetCb cb) { m_onAudioSet = std::move(cb); }
   /// The current audio track set (see AudioSetCb)
@@ -445,6 +467,8 @@ private:
   Config m_cfg;
   PacketCb m_onPacket;
   StartCb m_onStart;
+  SignalCb m_onSignal;
+  DescrambleCb m_onDescramble;
   StopCb m_onStop;
   LogCb m_log;
   AudioSetCb m_onAudioSet;
