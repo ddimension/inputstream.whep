@@ -36,6 +36,25 @@ int main()
   t.InjectControlMessage(R"({"type":"descramble","epoch":3,"pid":291,"caid":0,"provid":0,"ecmtime":0,"hops":0})");
   CHECK(nd == 2 && d.caid == 0 && d.cardsystem.empty());
   {
+    // subscription status of a tune (server events "status"): progress keeps the tune wait going, "given up" ends it
+    StatusEvent se;
+    int nst = 0;
+    t.SetStatusCallback([&](const StatusEvent& e) { se = e; nst++; });
+    CHECK(t.TuneProgress() == 0 && !t.StatusSupported());
+    t.InjectControlMessage(R"({"type":"status","epoch":4,"status":"tuning","progress":true})");
+    CHECK(nst == 1 && se.epoch == 4 && se.status == "tuning" && se.progress && se.graceTimeout == -1);
+    CHECK(t.TuneProgress() == 1 && t.StatusSupported());
+    t.InjectControlMessage(R"({"type":"status","epoch":4,"status":"noDescrambler","subscriptionError":"scrambled","text":"No descrambler","progress":true})");
+    CHECK(nst == 2 && se.status == "noDescrambler" && se.subscriptionError == "scrambled" && se.progress && t.TuneProgress() == 1);
+    CHECK(t.TuneStatusText() == "noDescrambler (scrambled)");
+    t.InjectControlMessage(R"({"type":"status","epoch":4,"status":"grace","graceTimeout":7,"progress":true})");
+    CHECK(se.graceTimeout == 7);
+    t.InjectControlMessage(R"({"type":"status","epoch":4,"status":"noStart","progress":false})");
+    CHECK(!se.progress && t.TuneProgress() == -1);
+    t.ResetTuneProgress();
+    CHECK(t.TuneProgress() == 0 && t.TuneStatusText().empty());
+  }
+  {
     std::string st;
     int sf = WHEPTransport::SelfTest(st);
     printf("%s", st.c_str());

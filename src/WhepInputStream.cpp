@@ -183,6 +183,7 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.caFile = Prop(pm, "ca_file");
   p.lowLatency = IsTrue(Prop(pm, "low_latency"));
   p.bandwidthAdaptation = !IsFalse(Prop(pm, "bandwidth_adaptation"));
+  p.offerH265 = !IsFalse(Prop(pm, "offer_h265"));
   p.allTracks = Prop(pm, "audio_tracks") != "best";
   p.audioLang = Prop(pm, "audio_lang");
   p.profile = Prop(pm, "profile");

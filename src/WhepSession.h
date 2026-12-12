@@ -50,6 +50,7 @@ struct Params
   std::string caFile; ///< PEM file with the trusted server certificate(s) (self-signed / private CA), instead of the CA store
   std::vector<std::string> iceServers; ///< overrides the ICE servers of the server's Link headers
   bool lowLatency = false;
+  bool offerH265 = true; ///< offer H.265 besides H.264 (tvheadend mode: the server then passes HEVC through)
   bool bandwidthAdaptation = true; ///< false: no transport-cc / REMB (opt-out of the server's bandwidth adaptation)
   std::vector<std::string> videoCodecs; ///< generic: offered video codecs in order (default h264 h265 vp8 vp9 av1)
   int trickle = -1; ///< generic: -1 auto, 0 never, 1 always (PATCH trickle-ice-sdpfrag)
@@ -146,6 +147,7 @@ public:
   void OnPacket(w::EsPacket&& p);
   void OnStart(const w::StartEvent& ev);
   void OnStop(const std::string& reason);
+  void OnTuneStatus();
   void OnAudioSet(const std::vector<w::AudioStream>& set);
   bool AcceptAudio(const w::AudioStream& s);
   void LogLine(int level, const std::string& msg) { if (m_log) m_log(level, msg); }
