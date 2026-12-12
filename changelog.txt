@@ -1,3 +1,8 @@
+v1.2.0
+- One shared WHEP client library (lib/whep-client) for inputstream.whep and pvr.hts (pvr.hts uses this repository as a git submodule)
+- Fix A/V sync with RTCP sender reports of different tracks that disagree by more than 3 s (e.g. cameras): they are distrusted and the tracks are aligned by arrival time
+- Tvheadend: stream profile (listitem property "profile"), signal and descramble events for pvr.hts
+- Cancelable HTTP/connect waits, control channel loss detection, recording mode and NULL-SRTP fixes of pvr.hts merged into the library
 v1.1.0
 - Generic WHEP (RFC 9725) client for other addons, .strm files and playlists: https, Bearer token, 307 redirects, Link ice-server, trickle ICE, VP8 / VP9 / AV1, G.711, G.722; whep:// and wheps://
 - tvheadend extensions are only used with tvheadend servers

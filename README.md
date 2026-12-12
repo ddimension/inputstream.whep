@@ -13,7 +13,7 @@ addon.xml of the video add-on:
 ```xml
 <requires>
   <import addon="xbmc.python" version="3.0.0"/>
-  <import addon="inputstream.whep" version="1.1.0"/>   <!-- optional="true" if it is only a nice-to-have -->
+  <import addon="inputstream.whep" version="1.2.0"/>   <!-- optional="true" if it is only a nice-to-have -->
 </requires>
 ```
 
