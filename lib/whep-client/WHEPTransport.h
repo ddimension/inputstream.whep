@@ -229,6 +229,9 @@ struct Config
   int reorderMaxMs = 200; ///< upper bound of the adaptive reorder buffer
   int gatherTimeoutMs = 1000;
   int reorderWaitMs = 60; ///< initial/minimum time a gap is waited for (NACK) before it is skipped; adapts up to reorderMaxMs
+  /// Polled while the transport waits (HTTP, connection, control replies): true ends the wait early (the
+  /// caller is being closed or aborted). The failed operation reports an error as for a timeout.
+  std::function<bool()> cancel;
   int connectTimeoutMs = 5000;
   int httpTimeoutMs = 5000;
   bool sendNack = true;
@@ -328,6 +331,8 @@ public:
 
   /// Ask the server to keep these channels (max 2) ready for a quick tune. Fire and forget.
   void Prepare(const std::vector<std::string>& channels);
+  /// liveness probe of the control channel: false when the server does not answer within timeoutMs
+  bool Ping(int timeoutMs);
 
   /// Stop the subscription (the session stays). Does not wait for the reply.
   void Stop();
@@ -348,6 +353,8 @@ public:
   std::string ResourceUrl() const { return m_sessionPath; }
   bool IsGeneric() const { return m_cfg.generic; }
   bool TrickleUsed() const { return m_trickleOn; }
+  /// monotonic time (NowUs) of the last RTP packet of any track, 0: none yet (watchdog of the demuxer)
+  int64_t LastRtpUs() const { return m_lastRtpUs; }
 
   VideoInfo GetVideoInfo();
   Stats GetStats();
@@ -521,6 +528,7 @@ private:
   std::atomic<bool> m_closing{false};
   std::atomic<bool> m_connected{false};
   std::atomic<bool> m_dcOpen{false};
+  std::atomic<int64_t> m_lastRtpUs{0};
   std::atomic<bool> m_gatherDone{false};
   std::atomic<int64_t> m_tPost{0}, m_tPostDone{0}, m_tConnected{0}, m_tControl{0};
 

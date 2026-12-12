@@ -1104,9 +1104,50 @@ SSL_CTX* TlsContext(bool verify, std::string* caInfo)
   return c;
 }
 
+// poll() in short slices so that Config::cancel ends the wait quickly; returns like poll (0: timeout or cancelled)
+static int PollCancel(struct pollfd* pf, int timeoutMs, const std::function<bool()>& cancel)
+{
+  if (!cancel)
+    return poll(pf, 1, timeoutMs);
+  int left = timeoutMs;
+  for (;;)
+  {
+    if (cancel())
+      return 0;
+    const int slice = left < 50 ? left : 50;
+    const int r = poll(pf, 1, slice);
+    if (r != 0)
+      return r;
+    left -= slice;
+    if (left <= 0)
+      return 0;
+  }
+}
+
+// condition variable wait in short slices so that Config::cancel ends it quickly
+template <class Pred>
+static bool WaitSliced(std::condition_variable& cv, std::unique_lock<std::mutex>& lk, int ms,
+                       const std::function<bool()>& cancel, Pred pred)
+{
+  if (!cancel)
+    return cv.wait_for(lk, std::chrono::milliseconds(ms), pred);
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (!pred())
+  {
+    if (cancel())
+      return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= until)
+      return pred();
+    cv.wait_until(lk, std::min(until, now + std::chrono::milliseconds(50)), pred);
+  }
+  return true;
+}
+
 // A connection (plain or TLS) of one HTTP exchange
 struct Conn
 {
+  const std::function<bool()>* cancel = nullptr;
   int fd = -1;
   SSL* ssl = nullptr;
   int timeoutMs = 5000;
@@ -1123,7 +1164,7 @@ struct Conn
   bool Wait(short ev)
   {
     struct pollfd pf = {fd, ev, 0};
-    return poll(&pf, 1, timeoutMs) == 1;
+    return (cancel ? PollCancel(&pf, timeoutMs, *cancel) : poll(&pf, 1, timeoutMs)) == 1;
   }
   bool WriteAll(const std::string& s)
   {
@@ -1192,9 +1233,11 @@ struct Conn
   }
 };
 
-bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::string& error)
+bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::string& error,
+              const std::function<bool()>* cancel = nullptr)
 {
   c.timeoutMs = timeoutMs;
+  c.cancel = cancel;
   struct addrinfo hints = {}, *res = nullptr;
   hints.ai_socktype = SOCK_STREAM;
   char ps[16];
@@ -1214,7 +1257,7 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::strin
     if (r != 0 && errno == EINPROGRESS)
     {
       struct pollfd pf = {fd, POLLOUT, 0};
-      if (poll(&pf, 1, timeoutMs) == 1)
+      if ((cancel ? PollCancel(&pf, timeoutMs, *cancel) : poll(&pf, 1, timeoutMs)) == 1)
       {
         int err = 0;
         socklen_t el = sizeof(err);
@@ -1416,7 +1459,7 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
 
     Conn c;
-    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, error))
+    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, error, &m_cfg.cancel))
       return false;
     bool ok = c.WriteAll(req);
     // receive
@@ -1959,6 +2002,17 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
           m_ctlCv.notify_all();
         });
     m_dc->onMessage([](rtc::binary) {}, [this](std::string s) { OnControl(s); });
+    m_dc->onClosed(
+        [this]()
+        {
+          // the control channel is gone (server restart / SCTP abort): the session is dead, the demuxer reconnects
+          if (m_dcOpen && !m_closing && m_open.exchange(false))
+          {
+            Log(LOG_INFO, "control channel closed");
+            if (m_onStop)
+              m_onStop("connection lost");
+          }
+        });
 
     video.addH264Codec(96);
     if (m_cfg.offerH265)
@@ -2017,7 +2071,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
   {
     const int waitMs = m_cfg.lowLatency ? std::min(m_cfg.gatherTimeoutMs, 400) : m_cfg.gatherTimeoutMs;
     std::unique_lock<std::mutex> lk(m_ctlMutex);
-    m_ctlCv.wait_for(lk, std::chrono::milliseconds(waitMs), [this] { return m_gatherDone.load(); });
+    WaitSliced(m_ctlCv, lk, waitMs, m_cfg.cancel, [this] { return m_gatherDone.load(); });
   }
   Log(LOG_DBG, "ICE gathering " + std::string(m_gatherDone ? "complete" : (trickle ? "running (trickle)" : "timed out")) +
                    " after " + std::to_string((NowUs() - t0) / 1000) + " ms");
@@ -2092,6 +2146,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   }
   m_connected = false;
   m_dcOpen = false;
+  m_lastRtpUs = 0;
   m_gatherDone = false;
   m_failedEarly = false;
   m_srtpKnown = false;
@@ -2317,7 +2372,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   }
   {
     std::unique_lock<std::mutex> lk(m_ctlMutex);
-    bool up = m_ctlCv.wait_for(lk, std::chrono::milliseconds(m_cfg.connectTimeoutMs),
+    bool up = WaitSliced(m_ctlCv, lk, m_cfg.connectTimeoutMs, m_cfg.cancel,
                                [this] { return (m_connected && m_dcOpen) || m_closing || m_failedEarly; });
     if (!up || !m_connected || !m_dcOpen)
     {
@@ -2430,7 +2485,7 @@ bool WHEPTransport::Request(const std::string& type, const std::string& fields, 
     return false;
   }
   std::unique_lock<std::mutex> lk(m_ctlMutex);
-  bool got = m_ctlCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return pend->done || m_closing; });
+  bool got = WaitSliced(m_ctlCv, lk, timeoutMs, m_cfg.cancel, [&] { return pend->done || m_closing; });
   m_pending.erase(id);
   if (!got || !pend->done)
   {
@@ -3886,13 +3941,23 @@ bool WHEPTransport::Tune(const std::string& channel, const std::string& profile,
 
 void WHEPTransport::Prepare(const std::vector<std::string>& channels)
 {
-  if (!m_open || channels.empty())
-    return;
+  if (!m_open)
+    return; // (an empty list withdraws the prepared channels)
   std::string f = "\"channels\":[";
   for (size_t i = 0; i < channels.size() && i < 2; i++)
     f += (i ? "," : "") + JsonEscape(channels[i]);
   f += "]";
   SendNoWait("prepare", f);
+}
+
+bool WHEPTransport::Ping(int timeoutMs)
+{
+  Json reply;
+  std::string err;
+  if (Request("ping", "", reply, err, timeoutMs))
+    return true;
+  // an error reply (unknown request) is an answer too
+  return err != "timeout" && err != "control channel closed" && m_open;
 }
 
 void WHEPTransport::Stop()
@@ -3950,6 +4015,7 @@ void WHEPTransport::Close()
     {
       m_dc->onMessage(nullptr);
       m_dc->onOpen(nullptr);
+      m_dc->onClosed(nullptr);
     }
     if (m_pc)
     {
@@ -4116,6 +4182,7 @@ void WHEPTransport::OnRtp(Track& t, const uint8_t* d, size_t len)
     t.loggedRx = true;
     Log(LOG_DBG, std::string("first RTP packet on ") + (t.type == StreamType::Video ? "video" : "audio") + ": pt " + std::to_string(pt) + " ssrc " + std::to_string(ssrc) + " seq " + std::to_string(p.seq));
   }
+  m_lastRtpUs = p.arrival;
   if (!t.haveSsrc)
   {
     t.ssrc = ssrc;
