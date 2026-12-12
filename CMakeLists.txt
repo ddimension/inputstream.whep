@@ -5,11 +5,6 @@ find_package(Kodi REQUIRED)
 
 set(CMAKE_CXX_STANDARD 17)
 
-# the WHEP transport shared with pvr.hts: vendored in whep-common/ for now (override with -DWHEP_COMMON_DIR=...,
-# e.g. when it moves into pvr.hts as a git submodule); static libdatachannel + OpenSSL
-if(NOT WHEP_COMMON_DIR)
-  set(WHEP_COMMON_DIR "${PROJECT_SOURCE_DIR}/whep-common")
-endif()
 if(DEFINED ENV{WHEP_DEPS_PREFIX})
   set(WHEP_DEPS_PREFIX "$ENV{WHEP_DEPS_PREFIX}")
 elseif(NOT WHEP_DEPS_PREFIX)
@@ -21,7 +16,12 @@ foreach(_lib datachannel juice srtp2 usrsctp ssl crypto)
   endif()
 endforeach()
 
-include_directories(${KODI_INCLUDE_DIR}/.. ${WHEP_DEPS_PREFIX}/include ${WHEP_COMMON_DIR} ${PROJECT_SOURCE_DIR}/src)
+# the shared WHEP client library lives in lib/whep-client (override with -DWHEP_COMMON_DIR=<dir with a CMakeLists
+# defining the target whep-client>, e.g. a checkout of this repository as a submodule of pvr.hts)
+if(NOT WHEP_COMMON_DIR)
+  set(WHEP_COMMON_DIR "${PROJECT_SOURCE_DIR}/lib/whep-client")
+endif()
+include_directories(${KODI_INCLUDE_DIR}/.. ${WHEP_DEPS_PREFIX}/include ${PROJECT_SOURCE_DIR}/src)
 add_compile_options(-fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections)
 
 set(WHEP_SOURCES src/addon.cpp
@@ -30,11 +30,9 @@ set(WHEP_SOURCES src/addon.cpp
                  src/WhepSession.cpp
                  src/WhepSession.h)
 
-# the shared transport (outside this project's directory) as a static library
-add_library(whep-common STATIC ${WHEP_COMMON_DIR}/WHEPTransport.cpp ${WHEP_COMMON_DIR}/WHEPTransport.h)
-set_target_properties(whep-common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_subdirectory(${WHEP_COMMON_DIR} whep-client)
 
-set(DEPLIBS whep-common
+set(DEPLIBS whep-client
             ${WHEP_DEPS_PREFIX}/lib/libdatachannel.a
             ${WHEP_DEPS_PREFIX}/lib/libjuice.a
             ${WHEP_DEPS_PREFIX}/lib/libsrtp2.a
