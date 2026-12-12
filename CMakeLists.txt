@@ -5,14 +5,24 @@ find_package(Kodi REQUIRED)
 
 set(CMAKE_CXX_STANDARD 17)
 
+# Static dependencies (OpenSSL, libdatachannel with libjuice/libsrtp/usrsctp), include/ and lib/ below one prefix:
+#  - Kodi's addon build system (cmake/addons) builds them from depends/common into ADDON_DEPENDS_PATH, which is part of
+#    CMAKE_PREFIX_PATH (default here)
+#  - our own CI (ci/build-deps.sh) and the local scripts pass the prefix explicitly through WHEP_DEPS_PREFIX
 if(DEFINED ENV{WHEP_DEPS_PREFIX})
   set(WHEP_DEPS_PREFIX "$ENV{WHEP_DEPS_PREFIX}")
 elseif(NOT WHEP_DEPS_PREFIX)
-  set(WHEP_DEPS_PREFIX "${PROJECT_SOURCE_DIR}/../deps/android-armv7")
+  find_library(WHEP_DATACHANNEL_LIB NAMES datachannel PATH_SUFFIXES lib NO_CACHE)
+  if(WHEP_DATACHANNEL_LIB)
+    get_filename_component(_whep_libdir "${WHEP_DATACHANNEL_LIB}" DIRECTORY)
+    get_filename_component(WHEP_DEPS_PREFIX "${_whep_libdir}/.." ABSOLUTE)
+  else()
+    set(WHEP_DEPS_PREFIX "${PROJECT_SOURCE_DIR}/../deps/android-armv7")
+  endif()
 endif()
 foreach(_lib datachannel juice srtp2 usrsctp ssl crypto)
   if(NOT EXISTS "${WHEP_DEPS_PREFIX}/lib/lib${_lib}.a")
-    message(FATAL_ERROR "WHEP dependency lib${_lib}.a not found in ${WHEP_DEPS_PREFIX}/lib (run ci/build-deps.sh)")
+    message(FATAL_ERROR "WHEP dependency lib${_lib}.a not found in ${WHEP_DEPS_PREFIX}/lib (depends/common via Kodi's addon build, or ci/build-deps.sh)")
   endif()
 endforeach()
 

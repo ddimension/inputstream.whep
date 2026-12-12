@@ -20,7 +20,13 @@ DIST=$WORK/dist
 
 # Kodi's cmake/addons expects the checkout in <prefix>/<addon-id>
 mkdir -p "$SRCS" "$DEFS/$ADDON"
-ln -sfn "$REPO" "$SRCS/$ADDON"
+# Our CI builds OpenSSL/libdatachannel itself (ci/build-deps.sh, WHEP_DEPS_PREFIX), so the depends/ directory, which
+# makes Kodi's addon build compile them a second time, is left out of the source view; the git directory too.
+rm -rf "$SRCS/$ADDON"; mkdir -p "$SRCS/$ADDON"
+for e in "$REPO"/* "$REPO"/.[!.]*; do
+  case "$(basename "$e")" in depends|.git) continue ;; esac
+  ln -s "$e" "$SRCS/$ADDON/"
+done
 echo "$ADDON file://$SRCS/$ADDON" > "$DEFS/$ADDON/$ADDON.txt"
 if [ "$TARGET" = android-armv7 ]; then
   : "${NDK_ROOT:?}"

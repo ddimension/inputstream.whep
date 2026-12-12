@@ -9,11 +9,14 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-$(cd "$HERE/../.." && pwd)/work}
 TARGET=${1:-android-armv7}
 JOBS=${JOBS:-$(nproc)}
-OSSL_VER=3.5.10
-OSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-DC_TAG=v0.25.0
-DC_COMMIT=af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
-PATCH=$HERE/patches/libdatachannel-rtp-extension.patch   # SRTP profile selection, rtcGetSrtpProfile, RTP extension/marker setters
+# one source of truth: the versions, URLs, hashes and the patch live in depends/common (used by Kodi's addon build too)
+DEPS=$HERE/../depends/common
+read -r _ OSSL_URL < "$DEPS/openssl/openssl.txt"
+read -r OSSL_SHA256 _ < "$DEPS/openssl/openssl.sha256"
+OSSL_VER=${OSSL_URL##*/openssl-}; OSSL_VER=${OSSL_VER%.tar.gz}
+read -r _ DC_URL DC_TAG < "$DEPS/libdatachannel/libdatachannel.txt"
+DC_COMMIT=af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc   # the commit the tag must resolve to (v0.25.0)
+PATCH=$DEPS/libdatachannel/0001-rtp-extension-srtp-profile.patch   # SRTP profile selection, rtcGetSrtpProfile, RTP extension/marker setters
 SRC=$WORK/src-deps
 OUT=$WORK/deps/$TARGET
 BO=$WORK/build-openssl-$TARGET
@@ -31,13 +34,13 @@ fi
 
 # ---- sources
 if [ ! -f "$SRC/openssl-$OSSL_VER.tar.gz" ]; then
-  curl -fsSL -o "$SRC/openssl-$OSSL_VER.tar.gz" "https://github.com/openssl/openssl/releases/download/openssl-$OSSL_VER/openssl-$OSSL_VER.tar.gz"
+  curl -fsSL -o "$SRC/openssl-$OSSL_VER.tar.gz" "$OSSL_URL"
 fi
 echo "$OSSL_SHA256  $SRC/openssl-$OSSL_VER.tar.gz" | sha256sum -c -
 [ -d "$SRC/openssl-$OSSL_VER" ] || tar -C "$SRC" -xzf "$SRC/openssl-$OSSL_VER.tar.gz"
 if [ ! -d "$SRC/libdatachannel" ]; then
   git clone --depth 1 -b $DC_TAG --recurse-submodules --shallow-submodules \
-    https://github.com/paullouisageneau/libdatachannel.git "$SRC/libdatachannel"
+    "$DC_URL" "$SRC/libdatachannel"
 fi
 [ "$(git -C "$SRC/libdatachannel" rev-parse HEAD)" = "$DC_COMMIT" ] || { echo "libdatachannel $DC_TAG is not $DC_COMMIT" >&2; exit 1; }
 git -C "$SRC/libdatachannel" checkout -q -- .
