@@ -22,7 +22,7 @@
        Importing it: <import addon="inputstream.whep" version="1.1.0"/> (optional="true" works as well). -->
   <extension
     point="kodi.inputstream"
-    listitemprops="token|tls_verify|ice_servers|low_latency|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|prepare"
+    listitemprops="token|tls_verify|ice_servers|low_latency|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|profile|prepare"
     protocols="whep|wheps"
     library_@PLATFORM@="@LIBRARY_FILENAME@"/>
   <extension point="xbmc.addon.metadata">

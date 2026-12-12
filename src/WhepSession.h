@@ -54,6 +54,7 @@ struct Params
   bool encrypt = true; ///< tvheadend only: false asks for NULL-SRTP (only if the server allows it)
   bool allTracks = true; ///< tvheadend: all audio tracks (false: only the best one)
   std::string audioLang; ///< tvheadend: preferred language, ISO 639-2
+  std::string profile; ///< tvheadend: stream profile of the POST / tune ("" / "auto": the server chooses)
   std::vector<std::string> prepare; ///< tvheadend: channel numbers the server should keep ready (predicted zaps)
   int openTimeoutMs = 12000;
   int idleCloseS = 30; ///< a live tvheadend session is kept this long after the stream was closed (fast zapping)

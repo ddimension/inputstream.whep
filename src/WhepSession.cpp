@@ -237,6 +237,7 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   cfg.videoCodecs = p.videoCodecs;
   cfg.trickle = p.trickle;
   cfg.lowLatency = p.lowLatency;
+  cfg.profile = p.profile;
   cfg.headers = headers;
   if (p.lowLatency)
   {
@@ -366,7 +367,7 @@ bool Session::Tune(const std::string& channel, bool& cold, std::string& error)
       m_accepting = true;
     }
     bool prepared = false;
-    if (m_tr->Tune(channel, "", error, 3000, &prepared))
+    if (m_tr->Tune(channel, m_p.profile, error, 3000, &prepared))
     {
       cold = !prepared;
       m_reused = true;
@@ -1045,7 +1046,7 @@ bool Session::EnsureTimeshift()
   const auto t0 = std::chrono::steady_clock::now();
   std::string err;
   bool prep = false, same = false;
-  if (!tr->Tune(m_channel, "", err, 3000, &prep, true, &same))
+  if (!tr->Tune(m_channel, m_p.profile, err, 3000, &prep, true, &same))
   {
     Log(1, "whep: timeshift tune failed: " + err);
     return false;

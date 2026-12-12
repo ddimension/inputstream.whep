@@ -183,6 +183,7 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.encrypt = !IsFalse(Prop(pm, "encrypt"));
   p.allTracks = Prop(pm, "audio_tracks") != "best";
   p.audioLang = Prop(pm, "audio_lang");
+  p.profile = Prop(pm, "profile");
   {
     const std::string t = Prop(pm, "trickle");
     p.trickle = IsTrue(t) ? 1 : (IsFalse(t) ? 0 : -1);
