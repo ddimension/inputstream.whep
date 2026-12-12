@@ -152,7 +152,9 @@ cmake -DADDONS_TO_BUILD=inputstream.whep -DADDON_SRC_PREFIX=<parent of this chec
 ```
 
 The project's own CI (`.github/workflows/ci.yml`, `ci/`) builds the same dependencies with `ci/build-deps.sh` (reading
-versions, hashes and the patch from `depends/common`, one source of truth) for Android armeabi-v7a (Kodi 22 releases)
-and passes them through `WHEP_DEPS_PREFIX`; `.github/workflows/build.yml` is Kodi's standard addon build check.
+versions, hashes and the patch from `depends/common`, one source of truth) for Android armeabi-v7a and passes them
+through `WHEP_DEPS_PREFIX`; `.github/workflows/build.yml` is Kodi's standard addon build check. Releases: tags `v1.*`
+from `main` are the Kodi 22 builds, tags `v23.*` from `Q` the Kodi 23 (master) builds, whose add-on version is `23.` +
+the version of `addon.xml.in`.
 
 License: GPL-2.0-or-later (LICENSE.md).

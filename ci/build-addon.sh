@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the addon for Android armeabi-v7a (API 24) or the host with Kodi's cmake/addons, exactly like the local scripts.
 # Usage: ci/build-addon.sh <addon-id> android-armv7|linux-x86_64
-# Env:   WORK (default ../work), XBMC (Kodi Piers checkout, default $WORK/xbmc), NDK_ROOT (android), PACKAGE_VERSION_SUFFIX
+# Env:   WORK (default ../work), XBMC (Kodi checkout, default $WORK/xbmc), NDK_ROOT (android),
+#        ADDON_VERSION_PREFIX (prepended to the packaged addon version, e.g. "23." for the Kodi 23 builds of branch Q)
 # Needs deps from ci/build-deps.sh in $WORK/deps/<target>.
 # Output: $WORK/dist/<addon-id>-<version>-<target>.zip (stripped)
 set -euo pipefail
@@ -59,6 +60,11 @@ cp -a "$INSTALL/$ADDON" "$DIST/$ADDON"
 "$STRIP" --strip-unneeded "$DIST/$ADDON/"lib*.so
 VER=$(sed -n 's/^  version="\(.*\)"$/\1/p' "$DIST/$ADDON/addon.xml" | head -1)
 [ -n "$VER" ] || { echo "no version in addon.xml" >&2; exit 1; }
+if [ -n "${ADDON_VERSION_PREFIX:-}" ]; then
+  sed -i "0,/^  version=\"$VER\"\$/s//  version=\"$ADDON_VERSION_PREFIX$VER\"/" "$DIST/$ADDON/addon.xml"
+  VER=$ADDON_VERSION_PREFIX$VER
+  grep -q "^  version=\"$VER\"\$" "$DIST/$ADDON/addon.xml" || { echo "version prefix failed" >&2; exit 1; }
+fi
 (cd "$DIST" && zip -qr "$ADDON-$VER-$TARGET.zip" "$ADDON")
 ls -l "$DIST"/*.zip "$DIST/$ADDON/"lib*.so
 echo "ADDON_VERSION=$VER" > "$DIST/version.env"

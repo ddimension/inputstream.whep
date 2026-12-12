@@ -10,5 +10,5 @@ set(ANDROID_PLATFORM android-24)
 set(ANDROID_STL c++_shared)
 set(OS android)  # makes Kodi AddonHelpers name the output lib<name>.so like on device
 include($NDK/build/cmake/android.toolchain.cmake)
-list(APPEND CMAKE_FIND_ROOT_PATH $WORK/build-addon/build/depends)
+list(APPEND CMAKE_FIND_ROOT_PATH $WORK/build-addon/build/depends $WORK/deps/android-armv7)  # ci/build-deps.sh prefix
 TC
