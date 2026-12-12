@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, Q]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -38,7 +38,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: work/deps/android-armv7
-          key: deps-android-armv7-ndk${{ env.NDK_VERSION }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/ci/gen-toolchain.sh', 'inputstream.whep/ci/patches/*') }}
+          key: deps-android-armv7-ndk${{ env.NDK_VERSION }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/ci/gen-toolchain.sh', 'inputstream.whep/depends/common/**') }}
 
       - name: Build OpenSSL + libdatachannel
         if: steps.deps.outputs.cache-hit != 'true'
@@ -78,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: work/deps/linux-x86_64
-          key: deps-linux-x86_64-${{ runner.os }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/ci/patches/*') }}
+          key: deps-linux-x86_64-${{ runner.os }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/depends/common/**') }}
 
       - name: Build OpenSSL + libdatachannel
         if: steps.deps.outputs.cache-hit != 'true'
