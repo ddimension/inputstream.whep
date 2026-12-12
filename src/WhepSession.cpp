@@ -763,6 +763,7 @@ void Session::ClearBuffer()
 {
   m_buf.clear();
   m_bufBytes = 0;
+  m_drift.clear();
 }
 
 void Session::Flush()
@@ -795,6 +796,7 @@ void Session::EnableStream(unsigned id, bool enable)
   for (const auto& kv : m_midPid)
     if (kv.second == id)
       mid = kv.first;
+  m_drift.erase(id); // a pending repeat must not come back with a later frame
   if (enable)
   {
     m_disabled.erase(id);
@@ -1141,8 +1143,71 @@ void Session::OnPacket(w::EsPacket&& p)
   pk.pts = pk.ptsValid ? TicksToStreamTime(p.pts) : 0;
   const size_t n = p.data.size();
   pk.data = std::move(p.data);
+  if (!video && !DriftFilter(pid, p, pk))
+    return;
   m_lastDts = p.dts;
   Push(std::move(pk), n);
+}
+
+// Drift control of a passed-through AC-3 / E-AC-3 stream (AudioDrift.h), m_mutex is held. false: the frame is dropped.
+// Kodi passes the audio through with "clock feedback" (SYNC_DISCON): ActiveAE leaves errors below 100 ms alone in that
+// mode (no pause bursts, no skipped frames), and the audio player moves the player clock to the audio once the error
+// exceeds 50 ms (maxpassthroughoffsyncduration); video follows the clock. So the frames after a dropped one keep their
+// own pts (a gap of one frame): the audio is one frame ahead of the clock until Kodi's next clock step (A/V within
+// 50 ms + one frame). Closing the gap instead would move the audio against the video for good, by one frame per
+// correction. A repeated frame keeps the pts of the original (no step back in time, which ActiveAE would take for
+// messy timestamps), and the audio lags by one frame, taken up the same way.
+bool Session::DriftFilter(unsigned pid, const w::EsPacket& p, const Packet& pk)
+{
+  if (!m_p.audioPassedThrough || (p.codec != w::Codec::Ac3 && p.codec != w::Codec::Eac3) || !pk.ptsValid)
+    return true;
+  Drift& d = m_drift[pid];
+  if (d.epoch != p.epoch || d.seg != p.seg)
+  {
+    d = Drift();
+    d.epoch = p.epoch;
+    d.seg = p.seg;
+  }
+  // E-AC-3: a dependent substream (strmtyp 1) belongs to the independent frame in front of it
+  const bool independent = p.codec == w::Codec::Ac3 || pk.data.size() < 3 || pk.data[0] != 0x0b ||
+                           pk.data[1] != 0x77 || (pk.data[2] >> 6) != 1;
+  if (!independent)
+  {
+    if (d.dropping)
+      return false;
+    if (!d.copies.empty())
+      d.copies.push_back(pk);
+    return true;
+  }
+  // a repeated frame (set) goes in front of the next independent frame; pushed last, as Push() can clear m_drift
+  std::vector<Packet> due;
+  due.swap(d.copies);
+  d.dropping = false;
+  bool keep = true;
+  const bool eac3 = p.codec == w::Codec::Eac3;
+  const auto a =
+      d.ctl.OnFrame(p.arrivalUs, static_cast<int64_t>(pk.pts), [&] { return m_p.audioPassedThrough(eac3); });
+  if (a != AudioDrift::Action::None)
+  {
+    const bool drop = a == AudioDrift::Action::Drop;
+    Log(2, std::string("whep: audio drift: ") + (drop ? "dropped" : "repeated") + " one " + CodecName(p.codec) +
+               " frame (" + std::to_string(d.ctl.FrameUs() / 1000) + " ms) of stream " + std::to_string(pid) +
+               ", source " + std::to_string(static_cast<int>(std::lround(d.ctl.Ppm()))) + " ppm, correction " +
+               std::to_string(d.ctl.Corrections()));
+    if (drop)
+    {
+      d.dropping = true;
+      keep = false;
+    }
+    else
+      d.copies.push_back(pk);
+  }
+  for (auto& c : due)
+  {
+    const size_t n = c.data.size();
+    Push(std::move(c), n);
+  }
+  return keep;
 }
 
 // a unit of the MP2T track (m_mutex is held): its time is on the stream time of the video and audio
@@ -1302,6 +1367,11 @@ bool Session::SeekMs(double ms, double& startPts)
 
 void Session::SetSpeed(int speed)
 {
+  {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    for (auto& d : m_drift)
+      d.second.ctl.Restart(); // a pause is a gap in the arrival times
+  }
   if (!CanSeek())
     return;
   w::TimeshiftInfo ti = m_tr->GetTimeshift();

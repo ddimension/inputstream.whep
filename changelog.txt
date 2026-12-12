@@ -1,3 +1,8 @@
+v1.9.0
+- Realtime audio passthrough (Kodi 23): with the listitem property audio_passthrough=true (set by pvr.hts together
+  with Kodi's realtimeaudiopassthrough=true) AC-3 / E-AC-3 are passed through, and the clock drift between server and
+  device is held by dropping or repeating one frame now and then (only while Kodi's output is a bitstream)
+
 v1.8.3
 - tvheadend: several video codecs in one session (RFC 3264 / RFC 8829). With H.265 offered next to H.264 the server
   answers with both payload types in the video m-line and sends each channel in its own codec, switching the payload

@@ -4,11 +4,13 @@
 
 #include "WhepInputStream.h"
 
+#include <kodi/AudioEngine.h>
 #include <kodi/Filesystem.h>
 #include <kodi/General.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 
 namespace
@@ -149,6 +151,25 @@ bool KodiHttp(const tvheadend::whep::HttpRequest& rq, tvheadend::whep::HttpRespo
   return true;
 }
 
+// Kodi passes the audio of a realtime stream through when the item allows it (realtimeaudiopassthrough, inputstream
+// API 3.4.2); before that it always decodes and resamples it
+bool KodiAllowsRealtimePassthrough()
+{
+  int v[3] = {0, 0, 0};
+  std::sscanf(kodi::addon::GetKodiTypeVersion(ADDON_INSTANCE_INPUTSTREAM).c_str(), "%d.%d.%d", &v[0], &v[1], &v[2]);
+  return v[0] > 3 || (v[0] == 3 && (v[1] > 4 || (v[1] == 4 && v[2] >= 2)));
+}
+
+// Kodi passes the audio through right now (a bitstream sink). Kodi's AC-3 encoder (transcoding, then Kodi resamples
+// itself) is a RAW sink too, at 48 kHz: E-AC-3 counts as passed through only at the 192 kHz of its IEC 61937 bursts
+// (a sink that takes E-AC-3 unpacked at 48 kHz is therefore left to Kodi as well).
+bool SinkIsBitstream(bool eac3)
+{
+  kodi::audioengine::AudioEngineFormat f;
+  return kodi::audioengine::GetCurrentSinkFormat(f) && f.GetDataFormat() == AUDIOENGINE_FMT_RAW &&
+         (!eac3 || f.GetSampleRate() > 48000);
+}
+
 void Log(int level, const std::string& msg)
 {
   ADDON_LOG l = level <= 0   ? ADDON_LOG_ERROR
@@ -188,6 +209,15 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.audioLang = Prop(pm, "audio_lang");
   p.profile = Prop(pm, "profile");
   p.startMs = std::atoll(Prop(pm, "start_ms").c_str());
+  // the playing addon set realtimeaudiopassthrough=true on the item as well (Kodi does not hand that one over)
+  if (IsTrue(Prop(pm, "audio_passthrough")))
+  {
+    if (KodiAllowsRealtimePassthrough())
+      p.audioPassedThrough = SinkIsBitstream;
+    else
+      kodi::Log(ADDON_LOG_INFO, "whep: audio_passthrough ignored, Kodi decodes realtime audio (inputstream API %s)",
+                kodi::addon::GetKodiTypeVersion(ADDON_INSTANCE_INPUTSTREAM).c_str());
+  }
   {
     const std::string t = Prop(pm, "trickle");
     p.trickle = IsTrue(t) ? 1 : (IsFalse(t) ? 0 : -1);
@@ -245,6 +275,8 @@ void CWhepInputStream::GetCapabilities(kodi::addon::InputstreamCapabilities& cap
 // The server paces the stream at 1x, a recording is not read ahead of the clock. For Kodi "not real time"
 // would mean the demuxer can run ahead (queues expected to be full: an empty audio queue then makes it flush
 // and re-seek), a real time stream is buffered / speed adjusted instead (see pvr.hts' WHEPDemuxer).
+// Kodi decodes the audio of a realtime stream unless the item has realtimeaudiopassthrough=true; with
+// audio_passthrough=true besides it the session holds the drift itself (AudioDrift.h).
 bool CWhepInputStream::IsRealTimeStream()
 {
   auto m_session = Sess();

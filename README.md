@@ -59,6 +59,7 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 | `trickle` | `auto` (default) / `true` / `false` | trickle ICE (PATCH `application/trickle-ice-sdpfrag`); auto: only if the server announces `Accept-Patch` |
 | `mode` | `auto` (default) / `generic` / `tvheadend` | auto: tvheadend for `/whep/channel/<n>` and `/whep/recording/<id>` URLs, else generic |
 | `user`, `pass` | string | HTTP Basic / Digest credentials (tvheadend; Basic in generic mode) |
+| `audio_passthrough` | `true` / `false` (default) | set it together with Kodi's `realtimeaudiopassthrough=true` (Kodi 23): Kodi then passes AC-3 / E-AC-3 through instead of decoding it, and the add-on holds the clock drift between server and device by dropping or repeating one frame when needed (only while Kodi's audio output is a bitstream) |
 | `ticket`, `audio_tracks`, `audio_lang`, `prepare`, `start_ms` | | tvheadend extensions, set by pvr.hts |
 
 ## What the client does (generic mode)

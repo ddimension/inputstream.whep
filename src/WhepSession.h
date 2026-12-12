@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "AudioDrift.h"
 #include "WHEPTransport.h"
 
 #include <atomic>
@@ -59,6 +60,10 @@ struct Params
   std::string profile; ///< tvheadend: stream profile of the POST / tune ("" / "auto": the server chooses)
   std::vector<std::string> prepare; ///< tvheadend: channel numbers the server should keep ready (predicted zaps)
   long long startMs = 0; ///< recording: start playing at this position (catch-up of an EPG entry that begins inside the recording)
+  /// The item allows passthrough of the realtime audio (Kodi: realtimeaudiopassthrough, see AudioDrift.h): AC-3 and
+  /// E-AC-3 frames are dropped / repeated to hold the clock drift while this returns true for the codec (argument:
+  /// E-AC-3) (Kodi passes the audio through). Empty: the drift is left to Kodi.
+  std::function<bool(bool)> audioPassedThrough;
   int openTimeoutMs = 12000;
   int idleCloseS = 30; ///< a live tvheadend session is kept this long after the stream was closed (fast zapping)
 };
@@ -168,6 +173,7 @@ private:
   void BuildVideo(const w::EsPacket& v);
   void Push(Packet&& pkt, size_t bytes);
   void ClearBuffer();
+  bool DriftFilter(unsigned pid, const w::EsPacket& p, const Packet& pk);
   bool EnsureStarted(std::string& error);
   void Log(int level, const std::string& msg) { if (m_log) m_log(level, msg); }
 
@@ -186,6 +192,14 @@ private:
   std::deque<Packet> m_buf;
   size_t m_bufBytes = 0;
   std::vector<StreamInfo> m_streams;
+  struct Drift ///< drift control of one audio stream (DriftFilter)
+  {
+    AudioDrift ctl;
+    uint32_t epoch = 0, seg = 0;
+    bool dropping = false; ///< a dropped frame: its dependent E-AC-3 frames go too
+    std::vector<Packet> copies; ///< a repeated frame (with its dependent frames), sent before the next one
+  };
+  std::map<unsigned, Drift> m_drift;
   std::vector<w::AudioStream> m_aset;
   std::vector<w::DataStream> m_dataStreams; ///< subtitles / teletext of the MP2T track (start event)
   void OnData(w::EsPacket&& p);

@@ -31,3 +31,8 @@ target_compile_options(whep-ctl-test PRIVATE -Wall -Wextra -Wno-unused-parameter
 target_link_libraries(whep-ctl-test PRIVATE
   ${DEPS}/lib/libdatachannel.a ${DEPS}/lib/libjuice.a ${DEPS}/lib/libsrtp2.a ${DEPS}/lib/libusrsctp.a
   ${DEPS}/lib/libssl.a ${DEPS}/lib/libcrypto.a Threads::Threads ${CMAKE_DL_LIBS})
+
+# offline test of the audio drift control (src/AudioDrift.h), no dependencies: run it, exit code 0 = pass
+add_executable(audio-drift-test audio-drift-test.cpp)
+target_include_directories(audio-drift-test PRIVATE ../src)
+target_compile_options(audio-drift-test PRIVATE -Wall -Wextra)
