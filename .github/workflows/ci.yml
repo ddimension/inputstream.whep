@@ -2,12 +2,15 @@
 # compile check of the addon and the host test tools. On a tag v* the Android zip is published as a GitHub Release.
 name: CI
 
+# Builds only when needed: on a v* tag or a manual start (not on every push).
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   ADDON: inputstream.whep
