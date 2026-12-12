@@ -1513,7 +1513,11 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std:
 
 WHEPTransport::WHEPTransport(const Config& cfg) : m_cfg(cfg), m_rng(cfg.simulateSeed)
 {
-  m_cancelFn = [this]() { return m_abortHttp.load() || (m_cfg.cancel && m_cfg.cancel()); };
+  m_cancelFn = [this]()
+  {
+    const int64_t dl = m_deleteDeadlineUs.load();
+    return m_abortHttp.load() || (dl != 0 && NowUs() > dl) || (m_cfg.cancel && m_cfg.cancel());
+  };
   InitTracks();
   // generic: the endpoint URL; tvheadend: http[s]://host[:port][/webroot]
   UrlParts u;
@@ -1554,6 +1558,12 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
                                  std::string& respBody, std::map<std::string, std::string>& respHeaders,
                                  std::string& error, const std::string& extraHeaders)
 {
+  const int64_t dl = m_deleteDeadlineUs.load();
+  if (dl != 0 && NowUs() > dl)
+  {
+    error = "timeout"; // the session DELETE of Close() is out of time
+    return false;
+  }
   UrlParts u;
   if (!ParseUrl(path, u))
   {
@@ -1611,7 +1621,7 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
       else if (same && !m_cfg.user.empty() && m_cfg.generic)
         rq.headers.emplace_back("Authorization", "Basic " + Base64(m_cfg.user + ":" + m_cfg.pass));
       for (const auto& h : m_cfg.headers)
-        if (same ? !(Lower(h.first) == "authorization" && !rq.headers.empty()) : Lower(h.first) != "authorization")
+        if (same && !(Lower(h.first) == "authorization" && !rq.headers.empty())) // none to another origin
           rq.headers.push_back(h);
       size_t ep = 0;
       while (ep < extraHeaders.size())
@@ -1853,6 +1863,8 @@ std::string WHEPTransport::CurrentTicket(bool refresh)
     return "";
   if (!m_cfg.ticketProvider)
     return m_cfg.ticket;
+  if (m_closing)
+    return m_ticket; // the cached ticket only: the provider may block (Close() must not hang)
   int64_t now = NowUs();
   if (!refresh && !m_ticket.empty() && now - m_ticketAt < int64_t(m_cfg.ticketMaxAgeS) * 1000000)
     return m_ticket;
@@ -2211,6 +2223,9 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error)
               m_onStop("connection lost");
           }
         }
+        {
+          std::lock_guard<std::mutex> lk(m_ctlMutex); // a waiter between its predicate check and its wait gets the wakeup
+        }
         m_ctlCv.notify_all();
       });
   pc->onGatheringStateChange(
@@ -2224,6 +2239,9 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error)
             m_candDone = true;
           }
           m_trickleCv.notify_all();
+          {
+            std::lock_guard<std::mutex> lk(m_ctlMutex);
+          }
           m_ctlCv.notify_all();
         }
       });
@@ -2254,7 +2272,10 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error)
         [this]()
         {
           m_tControl = NowUs();
-          m_dcOpen = true;
+          {
+            std::lock_guard<std::mutex> lk(m_ctlMutex);
+            m_dcOpen = true;
+          }
           m_ctlCv.notify_all();
         });
     dc->onMessage([](rtc::binary) {}, [this](std::string s) { OnControl(s); });
@@ -2500,6 +2521,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   {
     std::lock_guard<std::mutex> lk(m_mutex);
     m_videoPts.clear();
+    m_offeredCodecs = 0;
   }
   std::call_once(g_logInit,
                  []()
@@ -2784,11 +2806,8 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
 
 bool WHEPTransport::SessionOffersCodec(Codec c)
 {
-  std::lock_guard<std::mutex> lk(m_mutex);
-  for (const auto& kv : m_videoPts)
-    if (kv.second.codec == c)
-      return true;
-  return false;
+  // lock-free: called from wait predicates under the caller's mutex, which m_onPacket (called with m_mutex held) takes
+  return (m_offeredCodecs.load() >> static_cast<unsigned>(c)) & 1u;
 }
 
 std::string WHEPTransport::TuneStatusText()
@@ -2824,9 +2843,15 @@ bool WHEPTransport::Request(const std::string& type, const std::string& fields, 
   if (!fields.empty())
     msg += "," + fields;
   msg += "}";
+  auto drop = [&]
+  {
+    std::lock_guard<std::mutex> lk(m_ctlMutex);
+    m_pending.erase(id);
+  };
   auto dc = Dc();
   if (!dc || !dc->isOpen())
   {
+    drop();
     error = "control channel closed";
     return false;
   }
@@ -2837,6 +2862,7 @@ bool WHEPTransport::Request(const std::string& type, const std::string& fields, 
   }
   catch (const std::exception& e)
   {
+    drop();
     error = e.what();
     return false;
   }
@@ -2895,6 +2921,8 @@ static Codec CodecOfName(const std::string& n)
 void WHEPTransport::ApplyAudioMeta(const std::string& mid, const Json& a)
 {
   std::lock_guard<std::mutex> lk(m_infoMutex);
+  if (m_meta.size() >= 64 && !m_meta.count(mid))
+    return; // the mids are the server's choice: bounded
   AudioMeta& m = m_meta[mid];
   m.index = static_cast<int>(a.Num_("index", -1));
   m.codec = a.Str_("codec");
@@ -3070,6 +3098,10 @@ void WHEPTransport::ParseVideoAnswer(const std::string& sdp)
   {
     std::lock_guard<std::mutex> lk(m_mutex);
     m_videoPts = pts;
+    uint32_t mask = 0;
+    for (const auto& kv : pts)
+      mask |= 1u << static_cast<unsigned>(kv.second.codec);
+    m_offeredCodecs = mask;
   }
   if (first != Codec::Unknown)
     m_sessionVideo = first;
@@ -3252,6 +3284,13 @@ void WHEPTransport::ParseAudioAnswer(const std::string& sdp)
     size_t sl = enc.find('/');
     if (sl != std::string::npos)
       clock = atoi(enc.c_str() + sl + 1);
+    if (clock <= 0 || clock > 1000000)
+    {
+      // the clock is a divisor of the timing: a bogus value is not usable
+      Log(LOG_WARN, "audio payload type " + std::to_string(pt) + ": invalid clock rate, ignored");
+      p = eol;
+      continue;
+    }
     AudioFmt f;
     f.clock = clock;
     if (name == "mpa")
@@ -4423,6 +4462,9 @@ void WHEPTransport::Close()
     return;
   bool wasOpen = m_open.exchange(false);
   m_abortHttp = true; // a PATCH / POST of a helper thread ends at once (the session DELETE below is separate)
+  {
+    std::lock_guard<std::mutex> lk(m_ctlMutex); // a Request() / Open() waiter cannot miss m_closing
+  }
   m_ctlCv.notify_all();
   {
     std::lock_guard<std::mutex> lk(m_workMutex);
@@ -4456,9 +4498,9 @@ void WHEPTransport::Close()
     std::map<std::string, std::string> hdr;
     const int savedTimeout = m_cfg.httpTimeoutMs;
     m_cfg.httpTimeoutMs = std::min(savedTimeout, 400);
-    const int64_t deadline = NowUs() + 450000;
-    m_deleteDeadlineUs = deadline;
+    m_deleteDeadlineUs = NowUs() + 450000; // bounds all attempts (ticket, Digest challenge) via m_cancelFn
     AuthExchange("DELETE", m_sessionPath, "", "", status, resp, hdr, err);
+    m_deleteDeadlineUs = 0;
     m_cfg.httpTimeoutMs = savedTimeout;
     Log(LOG_DBG, "DELETE session -> " + std::to_string(status));
   }
