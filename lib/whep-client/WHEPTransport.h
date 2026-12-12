@@ -88,7 +88,7 @@ struct EsPacket
   std::string mid; ///< audio: SDP mid of the m-line (track) the frame came on ("audio": the first m-line)
   int audioPt = -1;
   uint32_t seg = 0; ///< timeline segment (bumped by every seek / return to live: the dts domain jumps there)
-  std::vector<uint8_t> extradata; ///< video keyframes of codecs which need it (AV1: av1C box), else empty
+  std::vector<uint8_t> extradata; ///< video keyframes: decoder configuration (H.264/H.265: Annex-B parameter sets, AV1: av1C box), else empty
   int pid = 0; ///< subtitle / teletext / AIT: the PID of the stream in the server's MP2T track (= the broadcast PID)
 };
 
