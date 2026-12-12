@@ -287,7 +287,6 @@ struct Config
   bool renegDropAnswer = false; ///< test: never answer the offers (the server falls back to fast-start audio)
   bool useAnchors = true; ///< take the timeline from the server's ts0/clock anchors (false: test, RTCP SR only)
   bool audioPassthrough = true; ///< offer MPA/AC3/EAC3/AAC/LATM besides Opus
-  bool encryptMedia = true; ///< false: ask for SRTP_NULL_SHA1_80 (retry encrypted if the server refuses)
   int nackDelayMs = 25; ///< wait for reordering before the first NACK
   int reorderMaxMs = 300; ///< upper bound of the adaptive reorder buffer
   int gatherTimeoutMs = 1000;
@@ -392,9 +391,6 @@ public:
   TimeshiftInfo GetTimeshift();
   /// true if the server offers timeshift in this session (hello reply)
   bool ServerHasTimeshift() const { return m_serverTimeshift; }
-  /// SRTP profile the PeerConnection negotiated ("" before connected)
-  std::string NegotiatedSrtp();
-  bool MediaEncrypted() const { return m_encrypted; }
   /// recording: duration from the start event (ms, 0 unknown) / the server sent "eof"
   int64_t RecordingDurationMs();
   bool Eof() const { return m_eof; }
@@ -454,7 +450,7 @@ private:
                     const std::string& extraHeaders = std::string());
   std::string CurrentTicket(bool refresh);
   void SendNoWait(const std::string& type, const std::string& fieldsJson);
-  bool OpenOnce(const std::string& firstChannel, std::string& error, bool encrypt);
+  bool OpenOnce(const std::string& firstChannel, std::string& error);
   bool OpenGenericRest(const std::string& answer, std::string& error);
   void Preflight();
   void ParseLinks(const std::string& linkHeader);
@@ -494,7 +490,7 @@ private:
                     const std::string& body, int& status, std::string& respBody,
                     std::map<std::string, std::string>& respHeaders, std::string& error,
                     const std::string& extraHeaders = std::string());
-  std::string BuildOffer(bool& ok, std::string& error, bool encrypt);
+  std::string BuildOffer(bool& ok, std::string& error);
   void OnRtp(Track& t, const uint8_t* data, size_t len);
   void OnControl(const std::string& text);
   bool Request(const std::string& type, const std::string& fieldsJson, Json& reply, std::string& error,
@@ -661,10 +657,7 @@ private:
   std::atomic<bool> m_eof{false};
   std::atomic<bool> m_renegAnswered{false};
   int64_t m_recDurationMs = 0; ///< guarded by m_infoMutex
-  std::atomic<bool> m_encrypted{true};
   std::atomic<bool> m_failedEarly{false}; ///< PeerConnection failed before it connected
-  std::string m_srtp, m_serverSrtp;
-  std::atomic<bool> m_srtpKnown{false};
   std::atomic<bool> m_open{false};
   std::atomic<bool> m_closing{false};
   std::atomic<bool> m_connected{false};

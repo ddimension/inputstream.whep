@@ -58,7 +58,6 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 | `trickle` | `auto` (default) / `true` / `false` | trickle ICE (PATCH `application/trickle-ice-sdpfrag`); auto: only if the server announces `Accept-Patch` |
 | `mode` | `auto` (default) / `generic` / `tvheadend` | auto: tvheadend for `/whep/channel/<n>` and `/whep/recording/<id>` URLs, else generic |
 | `user`, `pass` | string | HTTP Basic / Digest credentials (tvheadend; Basic in generic mode) |
-| `encrypt` | `true` (default) / `false` | tvheadend only: NULL-SRTP media if the server allows it. Ignored for generic servers |
 | `ticket`, `audio_tracks`, `audio_lang`, `prepare`, `start_ms` | | tvheadend extensions, set by pvr.hts |
 
 ## What the client does (generic mode)
@@ -93,7 +92,7 @@ The server picks one video and one audio codec from the offer. What Kodi can act
 
 Only with tvheadend servers (auto-detected by the URL, or `mode=tvheadend`) the tvheadend extensions are used: the
 `tvh-control` DataChannel, timeline anchors (`ts0`), pts-offset header extension, audio track renegotiation,
-timeshift / pause / seek, recordings, tickets, optional NULL-SRTP. pvr.hts hands over everything with these listitem
+timeshift / pause / seek, recordings, tickets. pvr.hts hands over everything with these listitem
 properties; the recording path is unchanged.
 
 ## Limitations
