@@ -50,6 +50,7 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 |---|---|---|
 | `token` | string | `Authorization: Bearer <token>` (RFC 9725 4.1) on POST / PATCH / DELETE; not sent to another host after a redirect |
 | `tls_verify` | `true` (default) / `false` | certificate check of https:// servers. `false` for self-signed LAN servers |
+| `ca_file` | path of a PEM file | the trusted certificate(s) of the server (self-signed server or private CA): the only trust anchor, instead of Kodi's / the system CA bundle. A server certificate in the file is trusted without its issuer. Host name (SAN / CN, IP SANs) is still checked. Uses the built-in OpenSSL client instead of Kodi's VFS (which has no CA file option). Ignored with `tls_verify=false` |
 | `ice_servers` | `stun:host:port turn:user:pass@host:port?transport=udp ...` (space separated) | replaces the ICE servers the server announces (`Link: <...>; rel="ice-server"`, RFC 9725 4.6) |
 | `low_latency` | `true` / `false` (default) | small jitter buffer, short waits for ICE gathering and for the first RTCP sender report |
 | `bandwidth_adaptation` | `true` (default) / `false` | `false` opts out of the server's bandwidth adaptation: no transport-wide-cc header extension / `rtcp-fb transport-cc` / `goog-remb` in the offer and answers, no TWCC or REMB feedback is sent (NACK / PLI stay). The tvheadend server then never lowers the bitrate for a slow link |
@@ -105,7 +106,7 @@ properties; the recording path is unchanged.
   second attempt after a failed connection (servers should answer them on OPTIONS).
 * Trickle ICE: local candidates are sent, candidates a server sends later (WHEP has no server-to-client trickle in RFC
   9725 apart from ICE restart / SSE) are not handled; ICE restart is not implemented.
-* `tls_verify=false` uses the HTTP client of Kodi (`verifypeer=false`).
+* `tls_verify=false` uses the HTTP client of Kodi (`verifypeer=false`); `ca_file` uses the built-in OpenSSL client (Kodi has no CA file option for its VFS).
 * Hardware decoding of VP8 / VP9 / AV1 depends on the device; AV1 needs Kodi 22 with a decoder.
 
 ## Host tests

@@ -1,3 +1,7 @@
+v1.7.0
+- New listitem property ca_file: PEM file with the trusted server certificate(s) (self-signed server / private CA) for https:// servers; it is the only trust anchor, the host name is still checked (SAN / CN, IP SANs). Served by the built-in OpenSSL client (Kodi VFS has no CA file option)
+- TLS error message names the property to set
+
 v1.6.0
 - Adaptive reorder / retransmission wait: instead of a fixed 60 ms start value the wait of a gap (NACK recovery) follows the measured inter-arrival jitter (p99 of the transit time changes per window of 400 packets, plus first-NACK delay and round trip), between 40 and 300 ms (was 60..200 ms, grown only by late arrivals). Fewer packets given up under network jitter. The rx stats log line shows the p99 jitter
 

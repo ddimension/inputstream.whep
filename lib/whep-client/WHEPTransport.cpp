@@ -1131,13 +1131,17 @@ size_t LoadCaDir(X509_STORE* st, const std::string& dir)
   return n;
 }
 
-SSL_CTX* TlsContext(bool verify, std::string* caInfo)
+// caFile (verify only): a PEM file with the trusted certificate(s) (self-signed server, private CA) which is then the
+// only trust anchor; a server certificate in it is trusted without its issuer (partial chain). Empty: the CA store.
+SSL_CTX* TlsContext(bool verify, const std::string& caFile, std::string* caInfo)
 {
   static std::mutex m;
-  static SSL_CTX* ctx[2] = {nullptr, nullptr};
-  static std::string info;
+  static std::map<std::string, SSL_CTX*> ctxs; // "" (no verification), "v" + caFile
+  static std::map<std::string, std::string> infos;
   std::lock_guard<std::mutex> lk(m);
-  SSL_CTX*& c = ctx[verify ? 1 : 0];
+  const std::string key = verify ? "v" + caFile : std::string();
+  SSL_CTX*& c = ctxs[key];
+  std::string& info = infos[key];
   if (!c)
   {
     c = SSL_CTX_new(TLS_client_method());
@@ -1145,7 +1149,25 @@ SSL_CTX* TlsContext(bool verify, std::string* caInfo)
       return nullptr;
     SSL_CTX_set_min_proto_version(c, TLS1_2_VERSION);
     SSL_CTX_set_mode(c, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
-    if (verify)
+    if (verify && !caFile.empty())
+    {
+      X509_STORE* st = SSL_CTX_get_cert_store(c);
+      const size_t n = LoadCaFile(st, caFile);
+      if (!n)
+      {
+        SSL_CTX_free(c);
+        c = nullptr;
+        info = "cannot read a certificate from " + caFile;
+        if (caInfo)
+          *caInfo = info;
+        ctxs.erase(key); // not cached: the file may appear later
+        return nullptr;
+      }
+      X509_STORE_set_flags(st, X509_V_FLAG_PARTIAL_CHAIN);
+      info = std::to_string(n) + " trusted certificates from " + caFile;
+      SSL_CTX_set_verify(c, SSL_VERIFY_PEER, nullptr);
+    }
+    else if (verify)
     {
       X509_STORE* st = SSL_CTX_get_cert_store(c);
       size_t n = 0;
@@ -1314,7 +1336,7 @@ struct Conn
   }
 };
 
-bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::string& error,
+bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std::string& caFile, std::string& error,
               const std::function<bool()>* cancel = nullptr)
 {
   c.timeoutMs = timeoutMs;
@@ -1366,10 +1388,11 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::strin
   if (!u.https)
     return true;
 
-  SSL_CTX* ctx = TlsContext(verify, nullptr);
+  std::string caInfo;
+  SSL_CTX* ctx = TlsContext(verify, caFile, &caInfo);
   if (!ctx || !(c.ssl = SSL_new(ctx)))
   {
-    error = "TLS initialisation failed";
+    error = ctx || caInfo.empty() ? "TLS initialisation failed" : caInfo;
     return false;
   }
   SSL_set_fd(c.ssl, c.fd);
@@ -1397,7 +1420,7 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, std::strin
     error = "TLS handshake with " + u.host + " failed";
     if (vr != X509_V_OK)
       error += std::string(": certificate not trusted (") + X509_verify_cert_error_string(vr) +
-               "), set inputstream.whep.tls_verify=false for self-signed servers";
+               "), set inputstream.whep.ca_file (or tls_verify=false) for self-signed servers";
     ERR_clear_error();
     return false;
   }
@@ -1459,7 +1482,7 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
   }
   // The embedding application's HTTP client (redirects, CA store, proxy are its business): generic servers, and the
   // https:// signalling of tvheadend (plain http:// keeps the built-in client: Digest, tickets, no VFS round trip)
-  if (m_cfg.http && (m_cfg.generic || u.https))
+  if (m_cfg.http && (m_cfg.generic || u.https) && !(u.https && m_cfg.tlsVerify && !m_cfg.caFile.empty()))
   {
     HttpRequest rq;
     rq.method = method;
@@ -1564,7 +1587,7 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
 
     Conn c;
-    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, error, &m_cfg.cancel))
+    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, m_cfg.caFile, error, &m_cfg.cancel))
       return false;
     bool ok = c.WriteAll(req);
     // receive

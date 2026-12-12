@@ -47,6 +47,7 @@ struct Params
   std::string bearer; ///< Authorization: Bearer <token>
   w::HttpFn http; ///< the HTTP client of the embedding application (Kodi VFS); empty: built-in (host tests)
   bool tlsVerify = true; ///< verify the certificate of https:// servers against the system CA store
+  std::string caFile; ///< PEM file with the trusted server certificate(s) (self-signed / private CA), instead of the CA store
   std::vector<std::string> iceServers; ///< overrides the ICE servers of the server's Link headers
   bool lowLatency = false;
   bool bandwidthAdaptation = true; ///< false: no transport-cc / REMB (opt-out of the server's bandwidth adaptation)

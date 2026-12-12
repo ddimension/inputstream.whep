@@ -179,6 +179,7 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.pass = Prop(pm, "pass");
   p.bearer = Prop(pm, "token");
   p.tlsVerify = !IsFalse(Prop(pm, "tls_verify"));
+  p.caFile = Prop(pm, "ca_file");
   p.lowLatency = IsTrue(Prop(pm, "low_latency"));
   p.bandwidthAdaptation = !IsFalse(Prop(pm, "bandwidth_adaptation"));
   p.encrypt = !IsFalse(Prop(pm, "encrypt"));

@@ -236,6 +236,7 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   cfg.bearer = p.bearer;
   cfg.http = p.http;
   cfg.tlsVerify = p.tlsVerify;
+  cfg.caFile = p.caFile;
   cfg.iceServers = p.iceServers;
   cfg.videoCodecs = p.videoCodecs;
   cfg.trickle = p.trickle;

@@ -53,6 +53,7 @@ int main(int argc, char** argv)
     else if (a == "--mode") p.mode = nx(); // auto | generic | tvheadend
     else if (a == "--token") p.bearer = nx();
     else if (a == "--no-tls-verify") p.tlsVerify = false;
+    else if (a == "--ca-file") p.caFile = nx();
     else if (a == "--ice") p.iceServers.push_back(nx());
     else if (a == "--low-latency") p.lowLatency = true;
     else if (a == "--trickle") p.trickle = atoi(nx().c_str()); // 0 / 1

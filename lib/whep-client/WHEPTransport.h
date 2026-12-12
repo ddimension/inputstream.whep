@@ -237,6 +237,10 @@ struct Config
   HttpFn http;
   std::string bearer; ///< Authorization: Bearer <token> (RFC 9725 4.1), not forwarded to another host on a redirect
   bool tlsVerify = true; ///< verify the server certificate of https:// (system CA store); false: self-signed LAN servers
+  /// PEM file with the trusted certificate(s) of the server (self-signed / private CA): the only trust anchor then,
+  /// instead of the system CA store. Only the built-in HTTP client can do this: it is used for https:// when set
+  /// (Config::http is ignored, Kodi's VFS has no option for a CA file).
+  std::string caFile;
   std::vector<std::pair<std::string, std::string>> headers; ///< extra HTTP request headers (e.g. from url|Header=Value)
   /// Overrides the ICE servers (RFC 9725 4.6 Link headers are used otherwise): "stun:host:port",
   /// "turn:user:pass@host:port?transport=udp"
