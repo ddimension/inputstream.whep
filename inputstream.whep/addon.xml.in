@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<addon
+  id="inputstream.whep"
+  version="1.1.0"
+  name="WHEP InputStream (WebRTC)"
+  provider-name="ddimension">
+  <requires>@ADDON_DEPENDS@</requires>
+  <!-- Selection by other addons / playlists (Kodi's standard way): the stream property
+         inputstream = inputstream.whep      (xbmcgui.ListItem.setProperty / #KODIPROP:inputstream=inputstream.whep)
+       Convenience: the protocol names whep:// (= http://) and wheps:// (= https://) select this addon without a property.
+       Settings: none. Everything is configured per playback through the listitem properties below, which Kodi hands
+       to the addon as "inputstream.whep.<name>" (README.md documents them):
+         token         Authorization: Bearer <token> (RFC 9725 4.1)
+         tls_verify    false: do not verify the certificate of https:// servers (self-signed LAN servers)
+         ice_servers   space separated stun:/turn: URIs, overrides the server's Link rel="ice-server" headers
+         low_latency   true: small jitter buffer / short waits
+         video_codecs  offered video codecs in order, default "h264 h265 vp8 vp9 av1"
+         trickle       auto (default) / true / false: trickle ICE (PATCH) if the server supports it
+         mode          auto (default) / generic / tvheadend
+         user, pass    HTTP Digest / Basic credentials
+         ticket, encrypt, audio_tracks, audio_lang, prepare   tvheadend extensions (pvr.hts)
+       Importing it: <import addon="inputstream.whep" version="1.1.0"/> (optional="true" works as well). -->
+  <extension
+    point="kodi.inputstream"
+    listitemprops="token|tls_verify|ice_servers|low_latency|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|prepare"
+    protocols="whep|wheps"
+    library_@PLATFORM@="@LIBRARY_FILENAME@"/>
+  <extension point="xbmc.addon.metadata">
+    <platform>@PLATFORM@</platform>
+    <license>GPL-2.0-or-later</license>
+    <source>https://github.com/ddimension/inputstream.whep</source>
+    <summary lang="en_GB">WebRTC (WHEP, RFC 9725) playback engine</summary>
+    <description lang="en_GB">Plays live streams of any WHEP server (WebRTC-HTTP Egress Protocol, RFC 9725): H.264, H.265, VP8, VP9, AV1 video and Opus, G.711, G.722 audio, over http(s) with Bearer token authentication, trickle ICE and STUN/TURN. Used by other add-ons and playlists through the inputstream listitem property; it has no settings of its own. It is also the playback engine of the Tvheadend HTSP client (pvr.hts), which plays recordings and live TV with timeshift over it.</description>
+    <description lang="de_DE">Spielt Live-Streams beliebiger WHEP-Server (WebRTC-HTTP Egress Protocol, RFC 9725) ab: Video H.264, H.265, VP8, VP9, AV1 und Audio Opus, G.711, G.722, ueber http(s) mit Bearer-Token, Trickle ICE und STUN/TURN. Wird von anderen Addons und Playlists ueber die Listitem-Eigenschaft inputstream benutzt und hat keine eigenen Einstellungen. Zugleich die Wiedergabe-Engine des Tvheadend-HTSP-Clients (pvr.hts) fuer Aufnahmen und Live-TV mit Timeshift.</description>
+    <news>1.1.0: generic WHEP (RFC 9725) for other addons and playlists: https, Bearer, redirects, Link ICE servers, trickle ICE, VP8/VP9/AV1/G.711/G.722</news>
+  </extension>
+</addon>

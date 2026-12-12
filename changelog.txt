@@ -1,0 +1,5 @@
+v1.1.0
+- Generic WHEP (RFC 9725) client for other addons, .strm files and playlists: https, Bearer token, 307 redirects, Link ice-server, trickle ICE, VP8 / VP9 / AV1, G.711, G.722; whep:// and wheps://
+- tvheadend extensions are only used with tvheadend servers
+v1.0.0
+- Initial version: WHEP / WebRTC playback of Tvheadend recordings, started by pvr.hts
