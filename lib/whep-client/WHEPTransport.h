@@ -586,6 +586,7 @@ private:
     Codec codec = Codec::Unknown;
   };
   std::map<int, VideoFmt> m_videoPts; ///< payload type -> codec of the answer's video m-line (guarded by m_mutex)
+  std::atomic<uint32_t> m_offeredCodecs{0}; ///< bit (1 << Codec) per codec in m_videoPts: read without m_mutex
   // trickle ICE (generic, PATCH): local candidates are sent after the POST returned
   std::mutex m_trickleMutex;
   std::vector<std::string> m_candQueue;

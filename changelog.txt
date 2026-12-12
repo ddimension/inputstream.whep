@@ -1,3 +1,11 @@
+v1.8.4
+- SessionOffersCodec() no longer takes the transport mutex (deadlock with the packet callback in a wait predicate)
+- Audio payload types with an invalid clock rate (<= 0 or > 1 MHz) are ignored (division by zero)
+- Close(): the session DELETE uses the cached ticket only and is bounded in time
+- At most 64 audio mids of the server are kept; a failed control request no longer leaves a pending entry
+- Kodi HTTP client: no configured headers to another origin after a redirect
+- Control channel wakeups are no longer lost (flags set / notified under the control mutex)
+
 v1.8.3
 - tvheadend: several video codecs in one session (RFC 3264 / RFC 8829). With H.265 offered next to H.264 the server
   answers with both payload types in the video m-line and sends each channel in its own codec, switching the payload
