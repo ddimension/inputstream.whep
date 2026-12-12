@@ -98,7 +98,8 @@ bool KodiHttp(const tvheadend::whep::HttpRequest& rq, tvheadend::whep::HttpRespo
   }
   f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "failonerror", "false");
   f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
-  f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "redirect-limit", "5");
+  // redirects are followed by the transport (same-origin rule for the credentials), not by libcurl
+  f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "redirect-limit", rq.followRedirects ? "5" : "0");
   f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "connection-timeout", std::to_string(std::max(1, rq.timeoutMs / 1000)));
   if (!rq.verifyTls)
     f.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "verifypeer", "false");
@@ -197,12 +198,17 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
     std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return std::tolower(ch); });
   // channels the server should keep ready for a quick zap (predicted by pvr.hts)
   p.prepare = Split(Prop(pm, "prepare"), ",");
-  m_session.reset(new whepis::Session(p, Log));
+  auto session = std::make_shared<whepis::Session>(p, Log);
+  {
+    std::lock_guard<std::mutex> lk(m_sessMutex);
+    m_sess = session; // visible for DemuxAbort while Open waits
+  }
   std::string err;
-  if (!m_session->Open(err))
+  if (!session->Open(err))
   {
     kodi::Log(ADDON_LOG_ERROR, "whep: open failed: %s", err.c_str());
-    m_session.reset();
+    std::lock_guard<std::mutex> lk(m_sessMutex);
+    m_sess.reset();
     return false;
   }
   return true;
@@ -210,13 +216,20 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
 
 void CWhepInputStream::Close()
 {
-  if (m_session)
-    m_session->Close();
-  m_session.reset();
+  std::shared_ptr<whepis::Session> s;
+  {
+    std::lock_guard<std::mutex> lk(m_sessMutex);
+    s = m_sess;
+  }
+  if (s)
+    s->Close();
+  std::lock_guard<std::mutex> lk(m_sessMutex);
+  m_sess.reset();
 }
 
 void CWhepInputStream::GetCapabilities(kodi::addon::InputstreamCapabilities& caps)
 {
+  auto m_session = Sess();
   // asked by Kodi after Open. tvheadend: recordings have a position / duration, live TV a timeshift buffer range, both
   // seek / pause. A generic WHEP server is a live stream: no seeking, no pausing, no position (the demuxer interface only).
   uint32_t mask = INPUTSTREAM_SUPPORTS_IDEMUX;
@@ -234,20 +247,27 @@ void CWhepInputStream::GetCapabilities(kodi::addon::InputstreamCapabilities& cap
 // and re-seek), a real time stream is buffered / speed adjusted instead (see pvr.hts' WHEPDemuxer).
 bool CWhepInputStream::IsRealTimeStream()
 {
+  auto m_session = Sess();
   return true;
 }
 
 bool CWhepInputStream::GetStreamIds(std::vector<unsigned int>& ids)
 {
+  auto m_session = Sess();
   if (!m_session)
     return false;
   for (const auto& s : m_session->Streams())
+  {
+    if (ids.size() >= INPUTSTREAM_MAX_STREAM_COUNT) // Kodi refuses the whole list above this
+      break;
     ids.push_back(s.id);
+  }
   return !ids.empty();
 }
 
 bool CWhepInputStream::GetStream(int streamid, kodi::addon::InputstreamInfo& stream)
 {
+  auto m_session = Sess();
   if (!m_session)
     return false;
   for (const auto& s : m_session->Streams())
@@ -310,35 +330,41 @@ bool CWhepInputStream::GetStream(int streamid, kodi::addon::InputstreamInfo& str
 
 void CWhepInputStream::EnableStream(int streamid, bool enable)
 {
+  auto m_session = Sess();
   if (m_session)
     m_session->EnableStream(static_cast<unsigned>(streamid), enable);
 }
 
 bool CWhepInputStream::OpenStream(int streamid)
 {
+  auto m_session = Sess();
   return m_session && m_session->OpenStream(static_cast<unsigned>(streamid));
 }
 
 void CWhepInputStream::DemuxReset()
 {
+  auto m_session = Sess();
   if (m_session)
     m_session->Reset();
 }
 
 void CWhepInputStream::DemuxAbort()
 {
+  auto m_session = Sess();
   if (m_session)
     m_session->Abort();
 }
 
 void CWhepInputStream::DemuxFlush()
 {
+  auto m_session = Sess();
   if (m_session)
     m_session->Flush();
 }
 
 DEMUX_PACKET* CWhepInputStream::DemuxRead()
 {
+  auto m_session = Sess();
   if (!m_session)
     return nullptr;
   whepis::Packet pk;
@@ -356,11 +382,11 @@ DEMUX_PACKET* CWhepInputStream::DemuxRead()
     DEMUX_PACKET* sc = AllocateDemuxPacket(0);
     if (sc)
       sc->iStreamId = DEMUX_SPECIALID_STREAMCHANGE;
-    return sc;
+    return sc ? sc : AllocateDemuxPacket(0);
   }
   DEMUX_PACKET* d = AllocateDemuxPacket(static_cast<int>(pk.data.size()));
   if (!d)
-    return nullptr;
+    return AllocateDemuxPacket(0); // out of memory: an empty packet, a nullptr would end the stream
   std::copy(pk.data.begin(), pk.data.end(), d->pData);
   d->iSize = static_cast<int>(pk.data.size());
   d->iStreamId = pk.streamId;
@@ -373,17 +399,20 @@ DEMUX_PACKET* CWhepInputStream::DemuxRead()
 // is only the fallback and does the same.
 bool CWhepInputStream::DemuxSeekTime(double time, bool backwards, double& startpts)
 {
+  auto m_session = Sess();
   return m_session && m_session->SeekMs(time, startpts);
 }
 
 void CWhepInputStream::DemuxSetSpeed(int speed)
 {
+  auto m_session = Sess();
   if (m_session)
     m_session->SetSpeed(speed);
 }
 
 bool CWhepInputStream::GetTimes(kodi::addon::InputstreamTimes& times)
 {
+  auto m_session = Sess();
   double b, e;
   long long start;
   if (!m_session || !m_session->GetTimes(b, e, start))
@@ -397,16 +426,19 @@ bool CWhepInputStream::GetTimes(kodi::addon::InputstreamTimes& times)
 
 int CWhepInputStream::GetTotalTime()
 {
+  auto m_session = Sess();
   return m_session ? m_session->TotalTimeMs() : 0;
 }
 
 int CWhepInputStream::GetTime()
 {
+  auto m_session = Sess();
   return m_session ? m_session->TimeMs() : 0;
 }
 
 bool CWhepInputStream::PosTime(int ms)
 {
+  auto m_session = Sess();
   double startPts = 0;
   return m_session && m_session->SeekMs(ms, startPts);
 }

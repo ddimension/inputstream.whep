@@ -88,17 +88,6 @@ bool Session::AcceptAudio(const w::AudioStream& s)
   return !(m_selectionKnown && m_unwanted.count(s.mid));
 }
 
-std::set<std::string> Session::RejectedMids()
-{
-  std::set<std::string> r;
-  if (!m_tr)
-    return r;
-  for (const auto& a : m_tr->AudioStreams())
-    if (!a.accepted)
-      r.insert(a.mid);
-  return r;
-}
-
 // ------------------------------------------------------------ session pool
 //
 // One live WHEP session per server+user stays in this addon process after the stream was closed: Kodi closes
@@ -118,6 +107,47 @@ struct Link
 
 namespace
 {
+// Teardown of a transport (DELETE of the session, threads, peer connection) runs on a helper thread: the Kodi thread
+// which closes a stream (stop, zap) must not wait for a network round trip. ShutdownPool waits for the helpers.
+std::mutex g_tdMutex;
+std::condition_variable g_tdCv;
+int g_tdRunning = 0;
+
+void CloseLinkAsync(std::shared_ptr<Link> l)
+{
+  if (!l || !l->tr)
+    return;
+  {
+    std::lock_guard<std::mutex> lk(g_tdMutex);
+    g_tdRunning++;
+  }
+  try
+  {
+    std::thread(
+        [l]() mutable
+        {
+          l->tr->Close();
+          l.reset();
+          std::lock_guard<std::mutex> lk(g_tdMutex);
+          g_tdRunning--;
+          g_tdCv.notify_all();
+        })
+        .detach();
+  }
+  catch (...)
+  {
+    l->tr->Close(); // no thread: synchronous (Close is bounded)
+    std::lock_guard<std::mutex> lk(g_tdMutex);
+    g_tdRunning--;
+  }
+}
+
+void WaitTeardowns(int ms)
+{
+  std::unique_lock<std::mutex> lk(g_tdMutex);
+  g_tdCv.wait_for(lk, std::chrono::milliseconds(ms), [] { return g_tdRunning == 0; });
+}
+
 struct Pool
 {
   std::mutex m;
@@ -174,6 +204,8 @@ struct Pool
     for (auto& kv : all)
       if (kv.second->tr)
         kv.second->tr->Close();
+    all.clear();
+    WaitTeardowns(3000);
   }
 };
 Pool& ThePool()
@@ -186,6 +218,24 @@ Pool& ThePool()
 void Session::ShutdownPool()
 {
   ThePool().Shutdown();
+}
+
+std::shared_ptr<Link> Session::LinkRef()
+{
+  std::lock_guard<std::mutex> lk(m_linkMutex);
+  return m_link;
+}
+
+std::set<std::string> Session::RejectedMids()
+{
+  std::set<std::string> r;
+  auto l = LinkRef();
+  if (!l)
+    return r;
+  for (const auto& a : l->tr->AudioStreams())
+    if (!a.accepted)
+      r.insert(a.mid);
+  return r;
 }
 
 void Session::ResetStream()
@@ -316,14 +366,32 @@ void Session::Detach()
     return;
   m_link->owner = nullptr;
   { std::lock_guard<std::mutex> lk(m_link->callMutex); } // a callback in flight is done
+  std::lock_guard<std::mutex> ll(m_linkMutex);
   m_link.reset();
   m_tr = nullptr;
+}
+
+// A kept session is reused only by a playback with the same server, user, credentials and transport settings
+// (TLS verification / CA file, media encryption, profile, tracks, ICE servers, ...): otherwise a session built with
+// tls_verify=false, an old CA file or another user would be handed to a caller which asked for something else.
+std::string Session::PoolKey(const std::string& base) const
+{
+  std::string k = base + "|" + m_p.user + "|" + m_p.bearer + "|" + m_p.pass + "|" + (m_p.tlsVerify ? "v" : "n") + "|" +
+                  m_p.caFile + "|" + (m_p.encrypt ? "e" : "p") + "|" + m_p.audioLang + "|" + m_p.profile + "|" +
+                  (m_p.allTracks ? "all" : "best") + "|" + (m_p.bandwidthAdaptation ? "b" : "-") + "|" +
+                  (m_p.lowLatency ? "l" : "-") + "|" + m_p.mode;
+  for (const auto& i : m_p.iceServers)
+    k += "|" + i;
+  for (const auto& h : m_headers)
+    k += "|" + h.first + "=" + h.second;
+  // the key stays in memory only; the credentials are folded into a hash, not kept as such
+  return base + "|" + m_p.user + "|" + std::to_string(std::hash<std::string>()(k));
 }
 
 bool Session::StartLink(const std::string& base, const std::string& firstChannel, std::string& error)
 {
   auto link = std::make_shared<Link>();
-  link->key = base + "|" + m_p.user;
+  link->key = PoolKey(base);
   link->idleCloseS = m_p.idleCloseS;
   w::Config cfg = LinkConfig(m_p, link, base, m_recording, m_recId, m_generic, m_genericUrl, m_headers);
   link->tr.reset(new w::WHEPTransport(cfg));
@@ -334,11 +402,15 @@ bool Session::StartLink(const std::string& base, const std::string& firstChannel
     m_accepting = true; // the first media can precede Open's return
   }
   link->owner = this;
-  m_link = link;
-  m_tr = link->tr.get();
+  {
+    std::lock_guard<std::mutex> ll(m_linkMutex);
+    m_link = link;
+    m_tr = link->tr.get();
+  }
   if (!link->tr->Open(firstChannel, error))
   {
     Detach();
+    CloseLinkAsync(link);
     return false;
   }
   return true;
@@ -347,7 +419,7 @@ bool Session::StartLink(const std::string& base, const std::string& firstChannel
 // Tune the kept session, or start one with the channel. cold: the server did not have it prepared.
 bool Session::Tune(const std::string& channel, bool& cold, std::string& error)
 {
-  const std::string key = m_base + "|" + m_p.user;
+  const std::string key = PoolKey(m_base);
   std::shared_ptr<Link> kept;
   {
     Pool& pool = ThePool();
@@ -364,8 +436,11 @@ bool Session::Tune(const std::string& channel, bool& cold, std::string& error)
     ResetStream();
     kept->owner = this;
     kept->idleSince = 0;
-    m_link = kept;
-    m_tr = kept->tr.get();
+    {
+      std::lock_guard<std::mutex> ll(m_linkMutex);
+      m_link = kept;
+      m_tr = kept->tr.get();
+    }
     {
       std::lock_guard<std::mutex> lk(m_mutex);
       m_openEpoch = m_tr->Epoch() + 1; // media of the previous channel is ignored
@@ -381,10 +456,11 @@ bool Session::Tune(const std::string& channel, bool& cold, std::string& error)
     }
     Log(1, "whep: tune of channel " + channel + " failed (" + error + "), new session");
     Detach();
-    kept->tr->Close();
+    ResetStream(); // the epoch filter of the failed tune must not drop the media of the new session
+    CloseLinkAsync(kept);
   }
   else if (kept)
-    kept->tr->Close();
+    CloseLinkAsync(kept);
   cold = true;
   m_reused = false;
   return StartLink(m_base, channel, error);
@@ -413,7 +489,7 @@ bool Session::WaitForMedia(int timeoutMs, bool allowReconnect, bool& codecMismat
 bool Session::Open(std::string& error)
 {
   Close();
-  m_aborted = false;
+  // m_aborted is cleared by Reset() only (Kodi's DemuxReset): an abort issued while a reconnect runs must survive it
   std::string url = m_p.url;
   // Kodi's URL header syntax: "<url>|Header=Value&Header2=Value2" (values percent-encoded)
   m_headers.clear();
@@ -542,7 +618,7 @@ bool Session::Open(std::string& error)
     {
       std::shared_ptr<Link> l = m_link;
       Detach();
-      l->tr->Close();
+      CloseLinkAsync(l);
     }
     return false;
   }
@@ -648,11 +724,11 @@ void Session::Close()
       pool.Start();
     }
     if (old && old != l)
-      old->tr->Close();
+      CloseLinkAsync(old);
     pool.cv.notify_all();
   }
   else
-    l->tr->Close();
+    CloseLinkAsync(l);
 }
 
 void Session::ClearBuffer()
@@ -1084,6 +1160,7 @@ ReadResult Session::Read(Packet& out)
     return ReadResult::End;
   if (m_failed && !m_aborted && !m_reconnected)
   {
+    // (Kodi's abort during the reconnect: Open() ends early, m_aborted stays set)
     // connection lost: one new session, resumed at the position
     const double pos = m_lastDts == w::NOPTS ? 0 : m_lastDts / 90.0;
     lk.unlock();
@@ -1093,7 +1170,13 @@ ReadResult Session::Read(Packet& out)
     Session* self = this;
     (void)self;
     m_reconnected = true;
-    if (Open(err))
+    const bool opened = Open(err);
+    if (m_aborted)
+    {
+      m_reconnected = false;
+      return ReadResult::Idle; // stop / zap while reconnecting: Kodi closes the stream next
+    }
+    if (opened)
     {
       double sp;
       if (m_recording && pos > 0)
@@ -1115,7 +1198,8 @@ ReadResult Session::Read(Packet& out)
 
 bool Session::CanSeek()
 {
-  return m_tr && m_tr->IsOpen() && m_tr->ServerHasTimeshift() && !m_failed;
+  auto l = LinkRef();
+  return l && l->tr->IsOpen() && l->tr->ServerHasTimeshift() && !m_failed;
 }
 
 // A prepared subscription has no timeshift buffer: tune the channel again with one (the picture restarts at live:
@@ -1203,9 +1287,10 @@ void Session::SetSpeed(int speed)
 // Kodi ITimes of a live stream: buffer range in the stream time domain, wall clock time of the live edge
 bool Session::GetTimes(double& ptsBegin, double& ptsEnd, long long& startTime)
 {
-  if (!m_tr || m_recording)
+  auto l = LinkRef();
+  if (!l || m_recording)
     return false;
-  w::TimeshiftInfo ti = m_tr->GetTimeshift();
+  w::TimeshiftInfo ti = l->tr->GetTimeshift();
   if (!ti.available || !ti.valid)
     return false;
   startTime = static_cast<long long>(std::time(nullptr)) - ti.endTicks / 90000;
@@ -1223,27 +1308,30 @@ bool Session::GetTimes(double& ptsBegin, double& ptsEnd, long long& startTime)
 
 bool Session::IsTimeshifting()
 {
-  if (!m_tr || m_recording)
+  auto l = LinkRef();
+  if (!l || m_recording)
     return false;
-  w::TimeshiftInfo ti = m_tr->GetTimeshift();
+  w::TimeshiftInfo ti = l->tr->GetTimeshift();
   return ti.available && ti.valid && (ti.speed != 100 || ti.shiftMs > 1000);
 }
 
 int Session::TotalTimeMs()
 {
-  if (!m_tr)
+  auto l = LinkRef();
+  if (!l)
     return 0;
   if (m_durationMs > 0)
     return static_cast<int>(m_durationMs);
-  w::TimeshiftInfo ti = m_tr->GetTimeshift();
+  w::TimeshiftInfo ti = l->tr->GetTimeshift();
   return ti.valid ? static_cast<int>((ti.endTicks - ti.beginTicks) / 90) : 0;
 }
 
 int Session::TimeMs()
 {
-  if (!m_tr)
+  auto l = LinkRef();
+  if (!l)
     return 0;
-  w::TimeshiftInfo ti = m_tr->GetTimeshift();
+  w::TimeshiftInfo ti = l->tr->GetTimeshift();
   if (!ti.valid)
     return 0;
   return static_cast<int>((ti.posTicks - ti.beginTicks) / 90);

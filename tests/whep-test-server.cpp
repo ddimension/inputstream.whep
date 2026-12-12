@@ -6,6 +6,9 @@
 //   whep-test-server --port 8890 [--path /whep/test] [--bearer TOKEN] [--redirect] [--abs-location] [--trickle]
 //       [--link-ice stun:127.0.0.1:3478] --video h264|h265|vp8|vp9|av1|none --audio opus|pcmu|pcma|g722|none
 //       --rtp-video 5004 --rtp-audio 5006      (UDP ports ffmpeg sends to)
+//       [--no-sr-audio|--no-sr-video] [--sr-delay-audio S] [--sr-skew-audio S]   (RTCP sender report cases)
+//       [--restart-after S] [--seq-jump-after S] [--big-au-after S]                (receive path cases)
+//       [--redirect-to URL]                                                        (POST /entry -> 307 to another origin)
 //       [--obu file.obu --fps 25]              (AV1: packetized by libdatachannel from a low-overhead OBU file)
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -56,6 +59,13 @@ struct Opts
   int port = 8890;
   std::string path = "/whep/test", bearer, linkIce, video = "h264", audio = "opus", obu;
   bool noSsrc = false;
+  bool noSrAudio = false, noSrVideo = false; ///< no RTCP sender reports for that track
+  int srDelayAudio = 0, srDelayVideo = 0; ///< sender reports of the track start only after this many seconds (late SR)
+  int restartAfter = 0; ///< seconds: the sender restarts (new SSRC, new sequence base, new timestamp base)
+  int seqJumpAfter = 0; ///< seconds: the sequence numbers jump forward by 20000 (same SSRC)
+  int bigAuAfter = 0; ///< seconds: each video packet is repeated 40 times with the same timestamp for bigAuSecs (an endless access unit)
+  int bigAuSecs = 4;
+  std::string redirectTo; ///< POST /entry answers 307 to this absolute URL (another origin)
   int srSkewAudio = 0; ///< seconds added to the NTP time of the audio sender reports (camera with a wrong audio SR clock)
   bool redirect = false, absLocation = false, trickle = false, noOptions = false, noLocation = false;
   int rtpVideo = 5004, rtpAudio = 5006, fps = 25;
@@ -73,6 +83,7 @@ struct Fwd
   int pt = 0;
   uint32_t ssrc = 0;
   bool video = false;
+  std::atomic<uint32_t> seqOff{0}, tsOff{0}, ssrcCur{0};
 };
 
 struct Resource
@@ -194,16 +205,22 @@ static void SendReports()
     {
       if (!f || !f->open || !f->pktCount)
         continue;
+      {
+        const bool aud = f == g_fa;
+        const double up = duration<double>(steady_clock::now() - g_t0).count();
+        if ((aud ? O.noSrAudio : O.noSrVideo) || up < (aud ? O.srDelayAudio : O.srDelayVideo))
+          continue;
+      }
       auto nowUs = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
       if (f == g_fa)
         nowUs += static_cast<int64_t>(O.srSkewAudio) * 1000000;
       uint64_t ntp = (static_cast<uint64_t>(nowUs / 1000000 + 2208988800ull) << 32) |
                      static_cast<uint64_t>((nowUs % 1000000) * 4294.967296);
       int64_t sinceUs = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count() - f->lastArrivalUs;
-      uint32_t rtpTs = f->lastTs + static_cast<uint32_t>(sinceUs * f->clock / 1000000);
+      uint32_t rtpTs = f->lastTs + static_cast<uint32_t>(sinceUs * f->clock / 1000000); // lastTs is the sent (offset) timestamp
       uint8_t b[28] = {0x80, 200, 0, 6};
       auto put = [&](int off, uint32_t v) { b[off] = v >> 24; b[off + 1] = v >> 16; b[off + 2] = v >> 8; b[off + 3] = v; };
-      put(4, f->ssrc);
+      put(4, f->ssrcCur ? f->ssrcCur.load() : f->ssrc);
       put(8, static_cast<uint32_t>(ntp >> 32));
       put(12, static_cast<uint32_t>(ntp));
       put(16, rtpTs);
@@ -258,25 +275,75 @@ static void ForwardLoop(int vport, int aport)
       if (!f || !f->open)
         continue;
       buf[1] = static_cast<uint8_t>((buf[1] & 0x80) | f->pt);
-      buf[8] = f->ssrc >> 24;
-      buf[9] = f->ssrc >> 16;
-      buf[10] = f->ssrc >> 8;
-      buf[11] = f->ssrc;
-      f->lastTs = (static_cast<uint32_t>(buf[4]) << 24) | (buf[5] << 16) | (buf[6] << 8) | buf[7];
-      f->lastArrivalUs = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
-      if (f->pktCount++ == 0)
-        Log(std::string("first RTP forwarded on ") + (f->video ? "video" : "audio"));
-      f->octets += static_cast<uint32_t>(n - 12);
-      try
+      const double up = duration<double>(steady_clock::now() - g_t0).count();
+      if (O.restartAfter && up >= O.restartAfter && !f->ssrcCur)
       {
-        if (!f->track->send(reinterpret_cast<const std::byte*>(buf), static_cast<size_t>(n)) && !f->warned.exchange(true))
-          Log("send returned false (track direction / not open?)");
+        f->ssrcCur = f->ssrc ^ 0x00a5a500u; // the sender restarted: new SSRC, new sequence and timestamp base
+        f->seqOff += 31000;
+        f->tsOff += 0x40000000u;
+        Log(std::string("RESTART ") + (f->video ? "video" : "audio") + ": new ssrc " + std::to_string(f->ssrcCur.load()));
       }
-      catch (const std::exception& e)
+      if (O.seqJumpAfter && up >= O.seqJumpAfter && f->seqOff.load() == 0)
       {
-        if (!f->warned.exchange(true))
-          Log(std::string("send: ") + e.what());
+        f->seqOff += 20000;
+        Log(std::string("SEQ JUMP ") + (f->video ? "video" : "audio"));
       }
+      const uint32_t ssrcOut = f->ssrcCur ? f->ssrcCur.load() : f->ssrc;
+      uint32_t ts0 = (static_cast<uint32_t>(buf[4]) << 24) | (buf[5] << 16) | (buf[6] << 8) | buf[7];
+      ts0 += f->tsOff;
+      const bool big = f->video && O.bigAuAfter && up >= O.bigAuAfter && up < O.bigAuAfter + O.bigAuSecs;
+      int copies = big ? 300 : 1;
+      static uint32_t bigTs = 0;
+      static bool bigOn = false;
+      if (big && !bigOn)
+      {
+        bigOn = true;
+        bigTs = ts0;
+        Log("BIG AU video starts");
+      }
+      if (big)
+        ts0 = bigTs, buf[1] &= 0x7f; // no marker: the unit never ends
+      else if (bigOn && f->video)
+      {
+        bigOn = false;
+        f->tsOff += 90000; // the next picture is a new one
+        ts0 += 90000;
+        Log("BIG AU video ends");
+      }
+      for (int c = 0; c < copies; c++)
+      {
+        uint16_t sq = static_cast<uint16_t>(((buf[2] << 8) | buf[3]) + f->seqOff.load());
+        if (c > 0)
+          sq = static_cast<uint16_t>(sq + 0), f->seqOff += 1, sq = static_cast<uint16_t>(((buf[2] << 8) | buf[3]) + f->seqOff.load());
+        uint8_t out[2048];
+        memcpy(out, buf, static_cast<size_t>(n));
+        out[2] = sq >> 8;
+        out[3] = sq;
+        out[4] = ts0 >> 24;
+        out[5] = ts0 >> 16;
+        out[6] = ts0 >> 8;
+        out[7] = ts0;
+        out[8] = ssrcOut >> 24;
+        out[9] = ssrcOut >> 16;
+        out[10] = ssrcOut >> 8;
+        out[11] = ssrcOut;
+        f->lastTs = ts0;
+        f->lastArrivalUs = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+        if (f->pktCount++ == 0)
+          Log(std::string("first RTP forwarded on ") + (f->video ? "video" : "audio"));
+        f->octets += static_cast<uint32_t>(n - 12);
+        try
+        {
+          if (!f->track->send(reinterpret_cast<const std::byte*>(out), static_cast<size_t>(n)) && !f->warned.exchange(true))
+            Log("send returned false (track direction / not open?)");
+        }
+        catch (const std::exception& e)
+        {
+          if (!f->warned.exchange(true))
+            Log(std::string("send: ") + e.what());
+        }
+      }
+      continue;
     }
   }
 }
@@ -413,6 +480,11 @@ static std::string HandleRequest(const std::string& method, const std::string& t
   {
     Log("  -> 307 to " + O.path);
     return Resp(307, "Temporary Redirect", "Location: " + O.path + "\r\n");
+  }
+  if (method == "POST" && !O.redirectTo.empty() && target == "/entry")
+  {
+    Log("  -> 307 to " + O.redirectTo);
+    return Resp(307, "Temporary Redirect", "Location: " + O.redirectTo + "\r\n");
   }
   if (method == "POST" && target.compare(0, O.path.size(), O.path) == 0)
   {
@@ -614,6 +686,14 @@ int main(int argc, char** argv)
     else if (a == "--trickle") O.trickle = true;
     else if (a == "--no-options") O.noOptions = true;
     else if (a == "--no-ssrc") O.noSsrc = true;
+    else if (a == "--no-sr-audio") O.noSrAudio = true;
+    else if (a == "--no-sr-video") O.noSrVideo = true;
+    else if (a == "--sr-delay-audio") O.srDelayAudio = atoi(nx().c_str());
+    else if (a == "--sr-delay-video") O.srDelayVideo = atoi(nx().c_str());
+    else if (a == "--restart-after") O.restartAfter = atoi(nx().c_str());
+    else if (a == "--seq-jump-after") O.seqJumpAfter = atoi(nx().c_str());
+    else if (a == "--big-au-after") O.bigAuAfter = atoi(nx().c_str());
+    else if (a == "--redirect-to") O.redirectTo = nx();
     else if (a == "--sr-skew-audio") O.srSkewAudio = atoi(nx().c_str());
     else if (a == "--link-ice") O.linkIce = nx();
     else if (a == "--video") O.video = Lower(nx());

@@ -213,6 +213,7 @@ struct HttpRequest
   std::vector<std::pair<std::string, std::string>> headers; ///< incl. Authorization
   int timeoutMs = 5000;
   bool verifyTls = true;
+  bool followRedirects = true; ///< false: a 3xx answer is returned as it is (the caller follows it, see HttpExchange)
 };
 struct HttpResponse
 {
@@ -540,6 +541,14 @@ private:
   std::string m_sessionPath; ///< tvheadend: path of the session; generic: absolute URL of the WHEP resource
   std::string m_etag; ///< generic: ETag of the resource (If-Match of the trickle PATCH)
   std::string m_lastUrl; ///< URL the last HTTP exchange ended at (after redirects), base of a relative Location
+  int m_syncDom = 0; ///< session time base: 0 undecided, 1 RTCP SR domain, 2 arrival domain (guarded by m_mutex)
+  bool m_srDistrust = false;
+  int64_t m_domOff = 0; ///< SR domain: offset added to the NTP time of a report
+  void TrySrSwitch(int64_t now);
+  void CapBuffers(Track& t, uint32_t ts, OutBox& out, int64_t now);
+  void PushPending(Track& t, EsPacket&& pkt, int64_t ext, bool hasOff, int32_t off);
+  void DrainPending(Track& t, int64_t now);
+  bool AcceptRtp(Track& t, uint32_t ssrc, RtpPacket& p, OutBox& out, int64_t now);
   bool m_srImplausibleLogged = false; ///< the RTCP SR plausibility warning is logged once per session
   std::atomic<bool> m_trickleOn{false};
   std::atomic<bool> m_serverTrickle{false}; ///< OPTIONS: Accept-Patch lists application/trickle-ice-sdpfrag
@@ -569,8 +578,22 @@ private:
   Codec m_sessionVideo = Codec::H264;
 
   // webrtc
-  std::shared_ptr<rtc::PeerConnection> m_pc;
-  std::shared_ptr<rtc::DataChannel> m_dc;
+  std::shared_ptr<rtc::PeerConnection> m_pc; ///< guarded by m_ptrMutex (copy with Pc())
+  std::shared_ptr<rtc::DataChannel> m_dc; ///< guarded by m_ptrMutex (copy with Dc())
+  std::mutex m_ptrMutex;
+  std::shared_ptr<rtc::PeerConnection> Pc()
+  {
+    std::lock_guard<std::mutex> lk(m_ptrMutex);
+    return m_pc;
+  }
+  std::shared_ptr<rtc::DataChannel> Dc()
+  {
+    std::lock_guard<std::mutex> lk(m_ptrMutex);
+    return m_dc;
+  }
+  std::atomic<bool> m_abortHttp{false}; ///< cancels the HTTP exchanges in flight (Close)
+  std::atomic<int64_t> m_deleteDeadlineUs{0};
+  std::function<bool()> m_cancelFn; ///< Config::cancel or m_abortHttp
   std::unique_ptr<Track> m_video;
   std::unique_ptr<Track> m_mpv; ///< the "mpv" m-line (MPEG-1/2 video), null if not offered
   std::unique_ptr<Track> m_mp2t; ///< the "mp2t" m-line (subtitles, teletext, AIT), null if not offered
@@ -714,6 +737,7 @@ private:
   std::condition_variable m_workCv;
   std::mutex m_workMutex;
   bool m_stopWorker = false;
+  bool m_workKick = false; ///< wake the worker early (guarded by m_workMutex)
 };
 
 } // namespace whep

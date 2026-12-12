@@ -611,8 +611,15 @@ whep_twcc_rx_packet(whep_twcc_rx_t *r, uint16_t seq, int64_t arr_us)
     r->n = 0;
   }
   idx = (int16_t)(uint16_t)(seq - r->base_seq);
-  if (idx < 0 || idx >= WHEP_TWCC_MAX)
-    return;                      /* reported already (or far away) */
+  if (idx >= WHEP_TWCC_MAX || idx <= -WHEP_TWCC_MAX) {
+    /* far away (a wrong first packet, a sender restart, a jump of the transport-wide sequence): rebase on this
+     * packet, else the feedback would stop for good */
+    r->base_seq = seq;
+    r->n = 0;
+    idx = 0;
+  }
+  if (idx < 0)
+    return;                      /* reported already (a late packet) */
   for (i = r->n; i < idx; i++)
     r->arr[i] = -1;
   r->arr[idx] = arr_us;
@@ -628,6 +635,7 @@ whep_twcc_rx_feedback(whep_twcc_rx_t *r, uint8_t *out, size_t outlen)
   uint8_t sym[WHEP_TWCC_MAX];
   int16_t dl[WHEP_TWCC_MAX];
   size_t off, ndelta = 0, total;
+  int consumed;
 
   if (!r->have_base || r->n == 0)
     return 0;
@@ -642,6 +650,10 @@ whep_twcc_rx_feedback(whep_twcc_rx_t *r, uint8_t *out, size_t outlen)
     return 0;
   }
   nsym = r->n - first;
+  /* a feedback packet has to fit: report a prefix now, the rest with the next one (<= 16 bytes per 7 packets) */
+  if (outlen > 24 && nsym > (int)((outlen - 24) / 16) * 7)
+    nsym = (int)((outlen - 24) / 16) * 7;
+  consumed = first + nsym;
   ref = r->arr[first] / 64000;
   prev = ref * 64000;
   for (i = 0; i < nsym; i++) {
@@ -708,8 +720,10 @@ whep_twcc_rx_feedback(whep_twcc_rx_t *r, uint8_t *out, size_t outlen)
       out[off++] = ((uint16_t)dl[i]) & 0xff;
     }
   }
-  r->base_seq += r->n;
-  r->n = 0;
+  r->base_seq += consumed;
+  r->n -= consumed;
+  if (r->n > 0)
+    memmove(r->arr, r->arr + consumed, (size_t)r->n * sizeof(r->arr[0]));
   return total;
 }
 

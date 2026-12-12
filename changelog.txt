@@ -1,3 +1,15 @@
+v1.8.0
+- Review fixes (robustness, security). One time base per session: audio and video are always in the same clock domain; without RTCP sender reports on every track both use arrival time until all tracks have one, then they switch together (a late report of one track no longer leaves the other in a different domain; the late-report recovery works)
+- RFC 3550 A.1 receive resynchronisation: a restarted sender (new SSRC, sequence number jump in either direction) is taken over after 3 consecutive packets instead of stalling for up to 65k packets; only payload types of the answer lock an SSRC (RTX / FEC cannot)
+- Bounded buffers: video access units / OBU fragments (16 MB), audio frames and PES packets (1 MB), queued units (32 MB): on overflow the unit is dropped, video waits for a keyframe (PLI)
+- Credentials only go to the origin of the configured endpoint: never to the host a Location / redirect names, never from https to http (redirects are followed by the transport, not by libcurl); TURN credentials are no longer logged, session URLs are logged without their query
+- A kept session is reused only for the same server, user, credentials, TLS verification / CA file, encryption, profile, tracks and ICE servers
+- Close / zap: the teardown (DELETE of the session, threads) runs on a helper thread and is bounded (about 0.4 s), pending HTTP exchanges are cancelled; no pointer is reset while another thread uses it (copies under a lock); the onTrack handler no longer captures stack locals; a failed tune on a kept session starts the new session cleanly; a reconnect inside Read() respects Kodi's abort
+- The worker no longer wakes up 500 times a second: 25 ms when idle, 2 ms only while a gap / queue needs it (less CPU on weak devices); the worker honours the wait for a timeline segment (pause / seek)
+- SPS: size and crop validated (no negative / huge sizes), no undefined shifts; transport-cc feedback rebases after a sequence jump and splits large feedback instead of dropping it
+- Kodi interface: out-of-memory in AllocateDemuxPacket no longer ends the stream, the stream list is capped at 1024, the session is reference counted against Close() on another thread
+- tests: whep-test-server --no-sr-audio / --no-sr-video / --sr-delay-audio / --sr-delay-video / --restart-after / --seq-jump-after / --big-au-after / --redirect-to; whep-is-probe --stress N; whep-ctl-test runs the self tests (RTP resync, caps)
+
 v1.7.0
 - New listitem property ca_file: PEM file with the trusted server certificate(s) (self-signed server / private CA) for https:// servers; it is the only trust anchor, the host name is still checked (SAN / CN, IP SANs). Served by the built-in OpenSSL client (Kodi VFS has no CA file option)
 - TLS error message names the property to set

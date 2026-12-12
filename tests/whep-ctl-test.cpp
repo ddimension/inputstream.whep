@@ -35,6 +35,12 @@ int main()
   CHECK(d.cardsystem == "Conax" && d.reader == "myreader" && d.from == "10.1.2.3" && d.protocol == "cs378x");
   t.InjectControlMessage(R"({"type":"descramble","epoch":3,"pid":291,"caid":0,"provid":0,"ecmtime":0,"hops":0})");
   CHECK(nd == 2 && d.caid == 0 && d.cardsystem.empty());
+  {
+    std::string st;
+    int sf = WHEPTransport::SelfTest(st);
+    printf("%s", st.c_str());
+    fails += sf;
+  }
   printf(fails ? "FAILED (%d)\n" : "ok\n", fails);
   return fails ? 1 : 0;
 }

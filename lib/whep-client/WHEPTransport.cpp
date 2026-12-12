@@ -39,6 +39,7 @@ namespace tvheadend
 {
 namespace whep
 {
+static const int64_t kSrPlausibleUs = 3000000; // max disagreement of the SR clocks of two tracks (see EnsureSync)
 
 namespace
 {
@@ -439,6 +440,8 @@ struct BitReader
       z++;
     if (z == 0)
       return 0;
+    if (z >= 32) // 1u << 32 is undefined: no valid value is that large
+      return 0xffffffffu;
     return ((1u << z) - 1) + U(z);
   }
   int32_t Se()
@@ -556,7 +559,7 @@ bool ParseSps(const uint8_t* sps, size_t n, VideoInfo& vi)
     if (br.U1())
     {
       uint32_t units = br.U(32), scale = br.U(32);
-      if (!br.Eof() && units > 0 && scale > 0)
+      if (!br.Eof() && units > 0 && scale > 0 && units <= 0x3fffffffu && scale <= 0x7fffffffu)
       {
         vi.fpsNum = static_cast<int>(scale);
         vi.fpsDen = static_cast<int>(units) * 2;
@@ -567,8 +570,12 @@ bool ParseSps(const uint8_t* sps, size_t n, VideoInfo& vi)
   }
   uint32_t cux = (chroma == 1 || chroma == 2) ? 2 : 1;
   uint32_t cuy = (chroma == 1 ? 2 : 1) * (2 - fmo);
-  vi.width = static_cast<int>(wmb * 16 - cux * (cl + cr));
-  vi.height = static_cast<int>((2 - fmo) * hmu * 16 - cuy * (ct + cb));
+  const int64_t w64 = static_cast<int64_t>(wmb) * 16 - static_cast<int64_t>(cux) * (static_cast<int64_t>(cl) + cr);
+  const int64_t h64 = static_cast<int64_t>(2 - fmo) * hmu * 16 - static_cast<int64_t>(cuy) * (static_cast<int64_t>(ct) + cb);
+  if (w64 < 16 || h64 < 16 || w64 > 16384 || h64 > 16384) // crop outside the picture / absurd size
+    return false;
+  vi.width = static_cast<int>(w64);
+  vi.height = static_cast<int>(h64);
   vi.profileIdc = profile;
   vi.levelIdc = level;
   return true;
@@ -629,8 +636,12 @@ bool ParseHevcSps(const uint8_t* sps, size_t n, VideoInfo& vi)
   if (br.Eof() || w == 0 || h == 0 || w > 16384 || h > 16384)
     return false;
   uint32_t sx = (chroma == 1 || chroma == 2) ? 2 : 1, sy = chroma == 1 ? 2 : 1;
-  vi.width = static_cast<int>(w - sx * (cl + cr));
-  vi.height = static_cast<int>(h - sy * (ct + cb));
+  const int64_t w64 = static_cast<int64_t>(w) - static_cast<int64_t>(sx) * (static_cast<int64_t>(cl) + cr);
+  const int64_t h64 = static_cast<int64_t>(h) - static_cast<int64_t>(sy) * (static_cast<int64_t>(ct) + cb);
+  if (w64 < 16 || h64 < 16 || w64 > 16384)
+    return false;
+  vi.width = static_cast<int>(w64);
+  vi.height = static_cast<int>(h64);
   return true;
 }
 
@@ -713,6 +724,14 @@ struct WHEPTransport::Track
   StreamStats* st = nullptr;
   std::atomic<uint32_t> ssrc{0};
   std::atomic<bool> haveSsrc{false};
+  // RFC 3550 A.1: probation of a new SSRC / of a sequence number jump (a restarted source)
+  bool dropAu = false; ///< the rest of an access unit dropped for its size (RTP timestamp dropTs) is skipped
+  uint32_t dropTs = 0;
+  uint32_t candSsrc = 0;
+  uint16_t candSeq = 0;
+  int candCount = 0;
+  uint16_t badSeq = 0;
+  int badCount = 0;
 
   // reorder buffer
   bool started = false;
@@ -1432,6 +1451,7 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std:
 
 WHEPTransport::WHEPTransport(const Config& cfg) : m_cfg(cfg), m_rng(cfg.simulateSeed)
 {
+  m_cancelFn = [this]() { return m_abortHttp.load() || (m_cfg.cancel && m_cfg.cancel()); };
   InitTracks();
   // generic: the endpoint URL; tvheadend: http[s]://host[:port][/webroot]
   UrlParts u;
@@ -1480,73 +1500,97 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
     u.port = m_port;
     u.path = path.empty() ? "/" : path;
   }
+  // Credentials only ever go to the origin (scheme, host, port) of the configured endpoint, never to the host a
+  // server-supplied Location / redirect names (RFC 9110 practice)
+  const std::string endpointOrigin = std::string(m_https ? "https://" : "http://") + m_host + ":" + std::to_string(m_port);
+  auto originOf = [](const UrlParts& x) { return std::string(x.https ? "https://" : "http://") + x.host + ":" + std::to_string(x.port); };
   // The embedding application's HTTP client (redirects, CA store, proxy are its business): generic servers, and the
   // https:// signalling of tvheadend (plain http:// keeps the built-in client: Digest, tickets, no VFS round trip)
   if (m_cfg.http && (m_cfg.generic || u.https) && !(u.https && m_cfg.tlsVerify && !m_cfg.caFile.empty()))
   {
-    HttpRequest rq;
-    rq.method = method;
-    rq.url = UrlString(u);
-    if (!m_cfg.generic && !m_cfg.user.empty() && m_cfg.bearer.empty())
+    // The redirects are followed here (307 / 308: same method and body; 301 / 302 / 303 for GET / HEAD / OPTIONS), not by the
+    // HTTP client, so that credentials never go to another origin or to http:// after an https:// request
+    for (int hop = 0;; hop++)
     {
-      // tvheadend: HTTP Digest / Basic credentials in the URL (user:pass@host), the HTTP stack answers the challenge
-      auto enc = [](const std::string& in)
+      const bool same = originOf(u) == endpointOrigin;
+      HttpRequest rq;
+      rq.method = method;
+      rq.url = UrlString(u);
+      rq.followRedirects = false;
+      if (!m_cfg.generic && !m_cfg.user.empty() && m_cfg.bearer.empty() && same)
       {
-        std::string o;
-        for (unsigned char ch : in)
+        // tvheadend without a ticket: HTTP Digest / Basic credentials in the URL (user:pass@host), the HTTP stack answers the challenge
+        auto enc = [](const std::string& in)
         {
-          if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
-            o += static_cast<char>(ch);
-          else
+          std::string o;
+          for (unsigned char ch : in)
           {
-            char b[4];
-            snprintf(b, sizeof(b), "%%%02X", ch);
-            o += b;
+            if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+              o += static_cast<char>(ch);
+            else
+            {
+              char b[4];
+              snprintf(b, sizeof(b), "%%%02X", ch);
+              o += b;
+            }
           }
+          return o;
+        };
+        const size_t se = rq.url.find("://");
+        if (se != std::string::npos && rq.url.find('@') == std::string::npos)
+          rq.url.insert(se + 3, enc(m_cfg.user) + ":" + enc(m_cfg.pass) + "@");
+      }
+      rq.contentType = contentType;
+      rq.body = body;
+      rq.timeoutMs = m_cfg.httpTimeoutMs;
+      rq.verifyTls = m_cfg.tlsVerify;
+      if (same && !m_cfg.bearer.empty())
+        rq.headers.emplace_back("Authorization", "Bearer " + m_cfg.bearer);
+      else if (same && !m_cfg.user.empty() && m_cfg.generic)
+        rq.headers.emplace_back("Authorization", "Basic " + Base64(m_cfg.user + ":" + m_cfg.pass));
+      for (const auto& h : m_cfg.headers)
+        if (same ? !(Lower(h.first) == "authorization" && !rq.headers.empty()) : Lower(h.first) != "authorization")
+          rq.headers.push_back(h);
+      size_t ep = 0;
+      while (ep < extraHeaders.size())
+      {
+        size_t e = extraHeaders.find("\r\n", ep);
+        std::string line = extraHeaders.substr(ep, e == std::string::npos ? std::string::npos : e - ep);
+        size_t c = line.find(':');
+        if (c != std::string::npos)
+          rq.headers.emplace_back(line.substr(0, c), line.substr(c + 1 + (line.size() > c + 1 && line[c + 1] == ' ' ? 1 : 0)));
+        if (e == std::string::npos)
+          break;
+        ep = e + 2;
+      }
+      HttpResponse rs;
+      if (!m_cfg.http(rq, rs, error))
+        return false;
+      status = rs.status;
+      respBody = rs.body;
+      respHeaders = rs.headers;
+      m_lastUrl = UrlString(u);
+      const bool idem = method == "GET" || method == "HEAD" || method == "OPTIONS";
+      const bool redir = status == 307 || status == 308 || (idem && (status == 301 || status == 302 || status == 303));
+      if (redir && respHeaders.count("location") && hop < 5)
+      {
+        UrlParts nu;
+        if (!ParseUrl(ResolveRef(u, respHeaders["location"]), nu))
+        {
+          error = "bad redirect target";
+          return false;
         }
-        return o;
-      };
-      const size_t se = rq.url.find("://");
-      if (se != std::string::npos && rq.url.find('@') == std::string::npos)
-        rq.url.insert(se + 3, enc(m_cfg.user) + ":" + enc(m_cfg.pass) + "@");
+        Log(LOG_INFO, "HTTP " + std::to_string(status) + " redirect to " + (nu.host == u.host ? nu.path.substr(0, nu.path.find('?')) : nu.host));
+        u = nu;
+        continue;
+      }
+      return true;
     }
-    rq.contentType = contentType;
-    rq.body = body;
-    rq.timeoutMs = m_cfg.httpTimeoutMs;
-    rq.verifyTls = m_cfg.tlsVerify;
-    if (!m_cfg.bearer.empty())
-      rq.headers.emplace_back("Authorization", "Bearer " + m_cfg.bearer);
-    else if (!m_cfg.user.empty() && m_cfg.generic)
-      rq.headers.emplace_back("Authorization", "Basic " + Base64(m_cfg.user + ":" + m_cfg.pass));
-    for (const auto& h : m_cfg.headers)
-      if (!(Lower(h.first) == "authorization" && !rq.headers.empty()))
-        rq.headers.push_back(h);
-    size_t ep = 0;
-    while (ep < extraHeaders.size())
-    {
-      size_t e = extraHeaders.find("\r\n", ep);
-      std::string line = extraHeaders.substr(ep, e == std::string::npos ? std::string::npos : e - ep);
-      size_t c = line.find(':');
-      if (c != std::string::npos)
-        rq.headers.emplace_back(line.substr(0, c), line.substr(c + 1 + (line.size() > c + 1 && line[c + 1] == ' ' ? 1 : 0)));
-      if (e == std::string::npos)
-        break;
-      ep = e + 2;
-    }
-    HttpResponse rs;
-    if (!m_cfg.http(rq, rs, error))
-      return false;
-    status = rs.status;
-    respBody = rs.body;
-    respHeaders = rs.headers;
-    m_lastUrl = rs.effectiveUrl.empty() ? rq.url : rs.effectiveUrl;
-    return true;
   }
-  const std::string origin = HostPort(u, true) + (u.https ? "s" : "");
   int attempt = 0, hops = 0;
   for (;;)
   {
-    const bool sameOrigin = HostPort(u, true) + (u.https ? "s" : "") == origin;
+    const bool sameOrigin = originOf(u) == endpointOrigin;
     // authorization header
     std::string auth;
     if (sameOrigin && !m_cfg.bearer.empty())
@@ -1587,7 +1631,7 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
 
     Conn c;
-    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, m_cfg.caFile, error, &m_cfg.cancel))
+    if (!ConnOpen(c, u, m_cfg.httpTimeoutMs, m_cfg.tlsVerify, m_cfg.caFile, error, &m_cancelFn))
       return false;
     bool ok = c.WriteAll(req);
     // receive
@@ -1770,6 +1814,8 @@ bool WHEPTransport::AuthExchange(const std::string& method, const std::string& p
   m_usedTicket = false;
   for (int pass = 0; pass < 2; pass++)
   {
+    if (pass == 1 && m_closing)
+      break; // no ticket round trip while closing
     std::string t = CurrentTicket(pass == 1);
     if (t.empty())
       break;
@@ -1804,12 +1850,13 @@ void WHEPTransport::SendNoWait(const std::string& type, const std::string& field
   if (!fields.empty())
     msg += "," + fields;
   msg += "}";
-  if (!m_dc || !m_dc->isOpen())
+  auto dc = Dc();
+  if (!dc || !dc->isOpen())
     return;
   Log(LOG_DBG, "ctl tx: " + msg);
   try
   {
-    m_dc->send(msg);
+    dc->send(msg);
   }
   catch (const std::exception& e)
   {
@@ -1835,6 +1882,19 @@ void WHEPTransport::SetupTrack(Track& t, std::shared_ptr<rtc::Track> rt)
   Track* tp = &t;
   t.track->onMessage([this, tp](rtc::binary msg) { OnRtp(*tp, reinterpret_cast<const uint8_t*>(msg.data()), msg.size()); },
                      nullptr);
+}
+
+// an ICE server spec for the log: scheme and host only, never the TURN credentials
+static std::string MaskIceSpec(const std::string& spec)
+{
+  size_t sc = spec.find(':');
+  std::string scheme = sc == std::string::npos ? "?" : spec.substr(0, sc);
+  size_t at = spec.rfind('@');
+  std::string rest = spec.substr(at == std::string::npos ? (sc == std::string::npos ? 0 : sc + 1) : at + 1);
+  size_t q = rest.find('?');
+  if (q != std::string::npos)
+    rest.resize(q);
+  return scheme + ":" + rest + (at != std::string::npos ? " (credentials hidden)" : "");
 }
 
 // "stun:host[:port]", "turn[s]:[user:pass@]host[:port][?transport=udp|tcp]" (RFC 7064 / 7065 URIs, as in the Link
@@ -2051,7 +2111,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
       if (MakeIceServer(spec, "", "", is))
         config.iceServers.push_back(is);
       else
-        Log(LOG_WARN, "ignoring unusable ICE server '" + spec.substr(0, spec.find('@') == std::string::npos ? spec.size() : spec.find('@')) + "'");
+        Log(LOG_WARN, "ignoring unusable ICE server '" + MaskIceSpec(spec) + "'");
     }
     trickle = m_cfg.trickle == 1 || (m_cfg.trickle == -1 && m_serverTrickle);
     if (!config.iceServers.empty())
@@ -2065,9 +2125,13 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     m_candPostDone = false;
     m_stopTrickle = false;
   }
-  m_pc = std::make_shared<rtc::PeerConnection>(config);
+  auto pc = std::make_shared<rtc::PeerConnection>(config);
+  {
+    std::lock_guard<std::mutex> plk(m_ptrMutex);
+    m_pc = pc;
+  }
 
-  m_pc->onStateChange(
+  pc->onStateChange(
       [this](rtc::PeerConnection::State s)
       {
         Log(LOG_DBG, "pc state " + std::to_string(static_cast<int>(s)));
@@ -2089,7 +2153,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
         }
         m_ctlCv.notify_all();
       });
-  m_pc->onGatheringStateChange(
+  pc->onGatheringStateChange(
       [this](rtc::PeerConnection::GatheringState s)
       {
         if (s == rtc::PeerConnection::GatheringState::Complete)
@@ -2104,7 +2168,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
         }
       });
   if (trickle)
-    m_pc->onLocalCandidate(
+    pc->onLocalCandidate(
         [this](rtc::Candidate c)
         {
           {
@@ -2121,16 +2185,20 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
   if (!generic)
   {
     // control channel first: the application m-line
-    m_dc = m_pc->createDataChannel("tvh-control");
-    m_dc->onOpen(
+    auto dc = pc->createDataChannel("tvh-control");
+    {
+      std::lock_guard<std::mutex> plk(m_ptrMutex);
+      m_dc = dc;
+    }
+    dc->onOpen(
         [this]()
         {
           m_tControl = NowUs();
           m_dcOpen = true;
           m_ctlCv.notify_all();
         });
-    m_dc->onMessage([](rtc::binary) {}, [this](std::string s) { OnControl(s); });
-    m_dc->onClosed(
+    dc->onMessage([](rtc::binary) {}, [this](std::string s) { OnControl(s); });
+    dc->onClosed(
         [this]()
         {
           // the control channel is gone (server restart / SCTP abort): the session is dead, the demuxer reconnects
@@ -2214,8 +2282,8 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     video.removeFeedback("goog-remb");
     video.removeFeedback("transport-cc");
   }
-  SetupTrack(*m_video, m_pc->addTrack(video));
-  SetupTrack(*m_audio, m_pc->addTrack(audio));
+  SetupTrack(*m_video, pc->addTrack(video));
+  SetupTrack(*m_audio, pc->addTrack(audio));
   if (m_mpv)
   {
     // MPEG-1/2 video, RFC 2250 section 3 (static payload type 32) on its own m-line; the PTS - DTS offset (B pictures)
@@ -2226,7 +2294,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     if (!m_cfg.bandwidthAdaptation)
       if (auto* rm = mpv.rtpMap(32))
         rm->removeFeedback("goog-remb");
-    SetupTrack(*m_mpv, m_pc->addTrack(mpv));
+    SetupTrack(*m_mpv, pc->addTrack(mpv));
   }
   if (m_mp2t)
   {
@@ -2236,10 +2304,10 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     if (!m_cfg.bandwidthAdaptation)
       if (auto* rm = ts.rtpMap(33))
         rm->removeFeedback("goog-remb");
-    SetupTrack(*m_mp2t, m_pc->addTrack(ts));
+    SetupTrack(*m_mp2t, pc->addTrack(ts));
   }
 
-  m_pc->setLocalDescription(rtc::Description::Type::Offer);
+  pc->setLocalDescription(rtc::Description::Type::Offer);
   int64_t t0 = NowUs();
   if (!trickle)
   {
@@ -2249,7 +2317,7 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
   }
   Log(LOG_DBG, "ICE gathering " + std::string(m_gatherDone ? "complete" : (trickle ? "running (trickle)" : "timed out")) +
                    " after " + std::to_string((NowUs() - t0) / 1000) + " ms");
-  auto desc = m_pc->localDescription();
+  auto desc = pc->localDescription();
   if (!desc)
   {
     ok = false;
@@ -2322,6 +2390,9 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   m_dcOpen = false;
   m_lastRtpUs = 0;
   m_srImplausibleLogged = false;
+  m_syncDom = 0;
+  m_srDistrust = false;
+  m_domOff = 0;
   m_gatherDone = false;
   m_failedEarly = false;
   m_srtpKnown = false;
@@ -2506,7 +2577,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   }
   else
     m_sessionPath = hdr["location"];
-  Log(LOG_INFO, "WHEP session " + m_sessionPath + " created in " +
+  Log(LOG_INFO, "WHEP session " + m_sessionPath.substr(0, m_sessionPath.find('?')) + " created in " +
                     std::to_string((m_tPostDone - m_tPost) / 1000) + " ms");
 
   // the video codec the server chose (one codec in the answer)
@@ -2561,7 +2632,10 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   }
   try
   {
-    m_pc->setRemoteDescription(rtc::Description(resp, rtc::Description::Type::Answer));
+    auto pc = Pc();
+    if (!pc)
+      throw std::runtime_error("closed");
+    pc->setRemoteDescription(rtc::Description(resp, rtc::Description::Type::Answer));
   }
   catch (const std::exception& e)
   {
@@ -2607,7 +2681,8 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
 
   try
   {
-    auto sp = m_pc->srtpProfile();
+    auto pcs = Pc();
+    auto sp = pcs ? pcs->srtpProfile() : std::nullopt;
     m_srtp = sp ? *sp : "";
     m_srtpKnown = true;
   }
@@ -2690,7 +2765,8 @@ bool WHEPTransport::Request(const std::string& type, const std::string& fields, 
   if (!fields.empty())
     msg += "," + fields;
   msg += "}";
-  if (!m_dc || !m_dc->isOpen())
+  auto dc = Dc();
+  if (!dc || !dc->isOpen())
   {
     error = "control channel closed";
     return false;
@@ -2698,7 +2774,7 @@ bool WHEPTransport::Request(const std::string& type, const std::string& fields, 
   Log(LOG_DBG, "ctl tx: " + msg);
   try
   {
-    m_dc->send(msg);
+    dc->send(msg);
   }
   catch (const std::exception& e)
   {
@@ -2972,7 +3048,8 @@ bool WHEPTransport::OpenGenericRest(const std::string& answer, std::string& erro
   (void)answer;
   try
   {
-    auto sp = m_pc->srtpProfile();
+    auto pcs = Pc();
+    auto sp = pcs ? pcs->srtpProfile() : std::nullopt;
     m_srtp = sp ? *sp : "";
     m_srtpKnown = true;
   }
@@ -3458,7 +3535,8 @@ void WHEPTransport::RenegLoop()
 
 void WHEPTransport::HandleOffer(const std::string& sdp)
 {
-  if (m_closing || !m_pc)
+  std::shared_ptr<rtc::PeerConnection> pc = Pc();
+  if (m_closing || !pc)
     return;
   std::vector<OfferLine> lines = ParseOfferLines(sdp);
   const std::string pref3 = Lang3(m_cfg.audioLang);
@@ -3590,7 +3668,22 @@ void WHEPTransport::HandleOffer(const std::string& sdp)
       if (accepted.count(kv.first))
         ensureState(kv.first, kv.second);
     }
-  m_pc->onTrack(
+  // the handler captures locals: it is removed again before they go away (also when the negotiation throws)
+  struct OnTrackGuard
+  {
+    std::shared_ptr<rtc::PeerConnection> pc;
+    ~OnTrackGuard()
+    {
+      try
+      {
+        pc->onTrack(nullptr);
+      }
+      catch (...)
+      {
+      }
+    }
+  } onTrackGuard{pc};
+  pc->onTrack(
       [&](std::shared_ptr<rtc::Track> t)
       {
         const std::string mid = t->mid();
@@ -3601,9 +3694,9 @@ void WHEPTransport::HandleOffer(const std::string& sdp)
         if (accepted.count(mid))
           ensureState(mid, t);
       });
-  m_pc->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Offer));
-  m_pc->setLocalDescription(rtc::Description::Type::Answer);
-  auto la = m_pc->localDescription();
+  pc->setRemoteDescription(rtc::Description(sdp, rtc::Description::Type::Offer));
+  pc->setLocalDescription(rtc::Description::Type::Answer);
+  auto la = pc->localDescription();
   if (!la)
     throw std::runtime_error("no local description");
   const std::string answer = std::string(*la);
@@ -3651,8 +3744,9 @@ void WHEPTransport::HandleOffer(const std::string& sdp)
       js += c;
   }
   js += "\"}";
-  if (m_dc && m_dc->isOpen())
-    m_dc->send(js);
+  if (auto dc = Dc())
+    if (dc->isOpen())
+      dc->send(js);
   Log(LOG_DBG, "ctl tx: answer (" + std::to_string(answer.size()) + " bytes)");
 }
 
@@ -4262,6 +4356,7 @@ void WHEPTransport::Close()
   if (m_closing.exchange(true))
     return;
   bool wasOpen = m_open.exchange(false);
+  m_abortHttp = true; // a PATCH / POST of a helper thread ends at once (the session DELETE below is separate)
   m_ctlCv.notify_all();
   {
     std::lock_guard<std::mutex> lk(m_workMutex);
@@ -4286,17 +4381,41 @@ void WHEPTransport::Close()
   if (m_trickleThread.joinable())
     m_trickleThread.join();
   // RFC 9725 4.2: the client DELETEs the session resource when it is done (also when the connection never came up)
+  // (short timeout, the cached ticket only: Close() must not hang on a lost network; the server expires the session)
+  m_abortHttp = false;
   if (!m_sessionPath.empty() && (wasOpen || m_cfg.generic))
   {
     int status = 0;
     std::string resp, err;
     std::map<std::string, std::string> hdr;
+    const int savedTimeout = m_cfg.httpTimeoutMs;
+    m_cfg.httpTimeoutMs = std::min(savedTimeout, 400);
+    const int64_t deadline = NowUs() + 450000;
+    m_deleteDeadlineUs = deadline;
     AuthExchange("DELETE", m_sessionPath, "", "", status, resp, hdr, err);
-    Log(LOG_DBG, "DELETE " + m_sessionPath + " -> " + std::to_string(status));
+    m_cfg.httpTimeoutMs = savedTimeout;
+    Log(LOG_DBG, "DELETE session -> " + std::to_string(status));
   }
   m_sessionPath.clear();
+  // The callbacks are removed first; the objects the Kodi thread may still be using (data channel, peer connection,
+  // tracks) are not reset here but released with the transport (copies of the shared pointers are taken under
+  // m_ptrMutex by their users)
+  std::shared_ptr<rtc::PeerConnection> pc;
+  std::shared_ptr<rtc::DataChannel> dc;
+  {
+    std::lock_guard<std::mutex> plk(m_ptrMutex);
+    pc = m_pc;
+    dc = m_dc;
+  }
   try
   {
+    if (pc)
+    {
+      pc->onTrack(nullptr);
+      pc->onStateChange(nullptr);
+      pc->onGatheringStateChange(nullptr);
+      pc->onLocalCandidate(nullptr);
+    }
     if (m_video->track)
       m_video->track->onMessage(nullptr);
     if (m_mpv && m_mpv->track)
@@ -4306,38 +4425,19 @@ void WHEPTransport::Close()
     for (auto& a : m_audioTrks)
       if (a->track)
         a->track->onMessage(nullptr);
-    if (m_dc)
+    if (dc)
     {
-      m_dc->onMessage(nullptr);
-      m_dc->onOpen(nullptr);
-      m_dc->onClosed(nullptr);
+      dc->onMessage(nullptr);
+      dc->onOpen(nullptr);
+      dc->onClosed(nullptr);
     }
-    if (m_pc)
-    {
-      m_pc->onStateChange(nullptr);
-      m_pc->onGatheringStateChange(nullptr);
-      m_pc->close();
-    }
+    if (pc)
+      pc->close();
   }
   catch (...)
   {
   }
-  m_dc.reset();
-  m_video->track.reset();
-  for (Track* x : {m_mpv.get(), m_mp2t.get()})
-    if (x)
-    {
-      x->track.reset();
-      x->rr.reset();
-    }
-  for (auto& a : m_audioTrks)
-  {
-    a->track.reset();
-    a->rr.reset();
-  }
   m_rtcAudio.clear();
-  m_video->rr.reset();
-  m_pc.reset();
   {
     std::lock_guard<std::mutex> lk(g_logMutex);
     g_logCb = nullptr;
@@ -4484,50 +4584,152 @@ void WHEPTransport::OnRtp(Track& t, const uint8_t* d, size_t len)
     Log(LOG_DBG, std::string("first RTP packet on ") + (t.type == StreamType::Video ? "video" : "audio") + ": pt " + std::to_string(pt) + " ssrc " + std::to_string(ssrc) + " seq " + std::to_string(p.seq));
   }
   m_lastRtpUs = p.arrival;
-  if (!t.haveSsrc)
-  {
-    t.ssrc = ssrc;
-    t.haveSsrc = true;
-  }
-  else if (ssrc != t.ssrc)
-    return;
-  if (&t == m_video.get() && (m_twccId > 0 || m_rembOn))
-    BweOnPacket(d, len, ssrc, p.arrival);
 
   OutBox out;
+  bool bwe = false, gap = false;
   {
     std::lock_guard<std::mutex> lk(m_mutex);
     int64_t now = p.arrival;
-    if (m_cfg.simulateLoss > 0 &&
-        (t.simBurstLeft > 0 || std::uniform_real_distribution<double>(0, 1)(m_rng) < m_cfg.simulateLoss))
+    if (AcceptRtp(t, ssrc, p, out, now))
     {
-      if (t.simBurstLeft > 0)
-        t.simBurstLeft--;
-      else if (m_cfg.simulateBurst > 1)
-        t.simBurstLeft = m_cfg.simulateBurst - 1;
-      t.st->simDropped++;
-      t.st->rtpPackets++;
-      if (t.simStash.size() > 1024)
-        t.simStash.erase(t.simStash.begin());
-      t.simStash[p.seq] = std::move(p);
-    }
-    else if (m_cfg.simulateReorder > 0 && !t.held &&
-             std::uniform_real_distribution<double>(0, 1)(m_rng) < m_cfg.simulateReorder)
-    {
-      t.st->simReordered++;
-      t.held.reset(new RtpPacket(std::move(p)));
-    }
-    else
-    {
-      PushRtp(t, std::move(p), out, now);
-      if (t.held)
+      bwe = &t == m_video.get() && (m_twccId > 0 || m_rembOn);
+      if (m_cfg.simulateLoss > 0 &&
+          (t.simBurstLeft > 0 || std::uniform_real_distribution<double>(0, 1)(m_rng) < m_cfg.simulateLoss))
       {
-        std::unique_ptr<RtpPacket> h = std::move(t.held);
-        PushRtp(t, std::move(*h), out, now);
+        if (t.simBurstLeft > 0)
+          t.simBurstLeft--;
+        else if (m_cfg.simulateBurst > 1)
+          t.simBurstLeft = m_cfg.simulateBurst - 1;
+        t.st->simDropped++;
+        t.st->rtpPackets++;
+        if (t.simStash.size() > 1024)
+          t.simStash.erase(t.simStash.begin());
+        t.simStash[p.seq] = std::move(p);
       }
+      else if (m_cfg.simulateReorder > 0 && !t.held &&
+               std::uniform_real_distribution<double>(0, 1)(m_rng) < m_cfg.simulateReorder)
+      {
+        t.st->simReordered++;
+        t.held.reset(new RtpPacket(std::move(p)));
+      }
+      else
+      {
+        PushRtp(t, std::move(p), out, now);
+        if (t.held)
+        {
+          std::unique_ptr<RtpPacket> h = std::move(t.held);
+          PushRtp(t, std::move(*h), out, now);
+        }
+      }
+      gap = !t.buf.empty() || t.held || !t.pending.empty() || !out.nackV.empty();
     }
   }
+  if (bwe)
+    BweOnPacket(d, len, ssrc, NowUs());
+  if (gap)
+  {
+    std::lock_guard<std::mutex> lk(m_workMutex);
+    m_workKick = true;
+    m_workCv.notify_one();
+  }
   FlushOut(out);
+}
+
+// SSRC lock and RFC 3550 A.1 style resynchronisation (caller holds m_mutex). The first packet of a payload type of the
+// answer locks the SSRC (RTX, FEC, ... never do). Another SSRC, or a jump of the sequence number by more than
+// MAX_DROPOUT, is dropped until kProbation packets with consecutive sequence numbers confirm a restarted source; then the
+// track restarts on it.
+bool WHEPTransport::AcceptRtp(Track& t, uint32_t ssrc, RtpPacket& p, OutBox& out, int64_t now)
+{
+  static const int kProbation = 3;
+  static const int kMaxDropout = 3000;
+  bool ptOk = true;
+  if (&t == m_video.get())
+    ptOk = m_videoPts.empty() || m_videoPts.count(p.pt);
+  else if (t.type == StreamType::Audio)
+    ptOk = m_audioPts.empty() || m_audioPts.count(p.pt);
+  if (!t.haveSsrc)
+  {
+    if (!ptOk)
+      return false;
+    t.ssrc = ssrc;
+    t.haveSsrc = true;
+    return true;
+  }
+  const bool same = ssrc == t.ssrc;
+  if (same)
+  {
+    if (!t.started)
+      return true;
+    int16_t dd = static_cast<int16_t>(p.seq - static_cast<uint16_t>(t.highExt));
+    if (dd <= kMaxDropout && dd >= -kMaxDropout)
+    {
+      t.badCount = 0;
+      return true;
+    }
+    if (t.badCount > 0 && p.seq == static_cast<uint16_t>(t.badSeq + 1))
+      t.badCount++;
+    else
+      t.badCount = 1;
+    t.badSeq = p.seq;
+    if (t.badCount < kProbation)
+      return false;
+  }
+  else
+  {
+    if (!ptOk)
+      return false;
+    if (t.candCount > 0 && t.candSsrc == ssrc && p.seq == static_cast<uint16_t>(t.candSeq + 1))
+      t.candCount++;
+    else
+    {
+      t.candSsrc = ssrc;
+      t.candCount = 1;
+    }
+    t.candSeq = p.seq;
+    if (t.candCount < kProbation)
+      return false;
+  }
+  // restart on this source
+  Log(LOG_WARN, std::string(t.type == StreamType::Video ? "video" : "audio") + (same ? " sequence number jump" : " new SSRC") +
+                    ": resynchronizing on a restarted stream (ssrc " + std::to_string(ssrc) + ", seq " + std::to_string(p.seq) + ")");
+  t.ssrc = ssrc;
+  t.started = false;
+  t.buf.clear();
+  t.nacks.clear();
+  t.givenUp.clear();
+  t.gapSince = 0;
+  t.lastNack = 0;
+  t.held.reset();
+  t.simStash.clear();
+  t.simDue.clear();
+  t.jHave = false;
+  t.disc = true;
+  t.badCount = t.candCount = 0;
+  if (t.haveTs && t.clock > 0)
+  {
+    // a restarted sender usually starts a new RTP timestamp base: keep the media time continuous
+    int32_t dts = static_cast<int32_t>(p.ts - t.lastTs);
+    if (std::llabs(static_cast<int64_t>(dts)) > 5LL * t.clock)
+    {
+      t.firstTs += p.ts - t.lastTs;
+      t.lastTs = p.ts;
+    }
+  }
+  t.abuf.clear();
+  t.abufOk = false;
+  if (&t == m_video.get())
+  {
+    t.au.clear();
+    t.auActive = false;
+    t.fuActive = false;
+    t.obuFragActive = false;
+    m_waitKey = true;
+    t.keyWaitSince = now;
+    t.st->pliSent++;
+    out.pli = true;
+  }
+  return true;
 }
 
 void WHEPTransport::FlushOut(OutBox& out)
@@ -4675,11 +4877,15 @@ void WHEPTransport::BweTick(int64_t now)
 
 void WHEPTransport::WorkerLoop()
 {
+  // 2 ms while something is in flight (a gap, queued units, a held packet), else 25 ms; OnRtp kicks the worker when a
+  // gap opens. (A fixed 2 ms tick is 500 wake-ups a second on an idle Fire TV.)
+  int waitMs = 2;
   for (;;)
   {
     {
       std::unique_lock<std::mutex> lk(m_workMutex);
-      m_workCv.wait_for(lk, std::chrono::milliseconds(2), [this] { return m_stopWorker; });
+      m_workCv.wait_for(lk, std::chrono::milliseconds(waitMs), [this] { return m_stopWorker || m_workKick; });
+      m_workKick = false;
       if (m_stopWorker)
         break;
     }
@@ -4689,6 +4895,7 @@ void WHEPTransport::WorkerLoop()
       std::lock_guard<std::mutex> lk(m_mutex);
       int64_t now = NowUs();
       LogStats(now);
+      TrySrSwitch(now);
       for (Track* t : AllTracks())
       {
         // a new sender report: re-sync the time base if it moved by more than 20 ms
@@ -4696,15 +4903,16 @@ void WHEPTransport::WorkerLoop()
         {
           t->lastResyncCheck = now;
           auto sy = t->rr->getSyncTimestamps();
-          if (sy.ntpTimestamp != 0 && std::string(t->syncSrc) == "arrival (NO SR)")
+          if (sy.ntpTimestamp != 0 && m_syncDom == 1 && std::string(t->syncSrc) == "arrival (NO SR)")
           {
-            // the first sender report came late: the shared wall clock replaces the arrival time base (once)
+            // the first sender report came late: the shared wall clock replaces the arrival time base (once); the
+            // track already is in the SR domain (placed with the offset of its peer), so d is a real skew
             int64_t ntpUs = static_cast<int64_t>(sy.ntpTimestamp >> 32) * 1000000 +
                             static_cast<int64_t>(((sy.ntpTimestamp & 0xffffffffull) * 1000000) >> 32);
             int32_t dts = static_cast<int32_t>(t->firstTs - static_cast<uint32_t>(sy.rtpTimestamp));
-            int64_t t0 = ntpUs + static_cast<int64_t>(dts) * 1000000 / t->clock;
+            int64_t t0 = ntpUs + static_cast<int64_t>(dts) * 1000000 / t->clock + m_domOff;
             int64_t d = t0 - t->t0us;
-            if (std::llabs(d) < 3000000)
+            if (std::llabs(d) < kSrPlausibleUs)
             {
               Log(LOG_INFO, std::string(t->type == StreamType::Video ? "video" : "audio") +
                                 " time base moved to the RTCP sender report by " + std::to_string(d / 1000) + " ms");
@@ -4719,7 +4927,7 @@ void WHEPTransport::WorkerLoop()
             int64_t ntpUs = static_cast<int64_t>(sy.ntpTimestamp >> 32) * 1000000 +
                             static_cast<int64_t>(((sy.ntpTimestamp & 0xffffffffull) * 1000000) >> 32);
             int32_t dts = static_cast<int32_t>(t->firstTs - static_cast<uint32_t>(sy.rtpTimestamp));
-            int64_t t0 = ntpUs + static_cast<int64_t>(dts) * 1000000 / t->clock;
+            int64_t t0 = ntpUs + static_cast<int64_t>(dts) * 1000000 / t->clock + m_domOff;
             int64_t d = t0 - t->t0us;
             // only a shift that two consecutive reports agree on (a single SR is noisy: it carries the
             // time of sending of the last packet)
@@ -4758,16 +4966,14 @@ void WHEPTransport::WorkerLoop()
         if (t->started)
           DrainTrack(*t, out, now);
         if (!t->pending.empty() && Ready(*t, now))
-        {
-          while (!t->pending.empty())
-          {
-            Track::Out o = std::move(t->pending.front());
-            t->pending.pop_front();
-            FinalizeUnit(*t, std::move(o.pkt), o.ext, o.hasOff, o.off);
-          }
-        }
+          DrainPending(*t, now);
       }
       FlushData(now);
+      bool busy = !m_dataPending.empty();
+      for (Track* t : AllTracks())
+        if (!t->buf.empty() || t->held || !t->simDue.empty() || !t->pending.empty() || !t->nacks.empty())
+          busy = true;
+      waitMs = busy ? 2 : 25;
       Track& v = *m_video;
       if (m_waitKey && !m_videoOnMpv && v.keyWaitSince && now - v.keyWaitSince > 300000 && now - v.lastPli >= 500000 && v.started)
       {
@@ -5019,9 +5225,16 @@ void WHEPTransport::DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, 
     t.lastTs = p.ts;
   }
   ext = t.extTs;
+  if (t.dropAu)
+  {
+    if (p.ts == t.dropTs)
+      return; // the rest of an access unit which was dropped for its size
+    t.dropAu = false;
+  }
   if (&t == m_mpv.get())
   {
     DepacketizeMpv(t, p, ext, disc, out, now);
+    CapBuffers(t, p.ts, out, now);
     return;
   }
   if (&t == m_mp2t.get())
@@ -5032,6 +5245,7 @@ void WHEPTransport::DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, 
   if (t.type == StreamType::Video)
   {
     DepacketizeVideo(t, p, ext, disc, out, now);
+    CapBuffers(t, p.ts, out, now);
     return;
   }
   if (p.payload.empty())
@@ -5045,6 +5259,47 @@ void WHEPTransport::DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, 
     t.auSize = 0;
   }
   DepacketizeAudio(t, p, ext, out, now);
+  CapBuffers(t, p.ts, out, now);
+}
+
+// Access unit / reassembly buffers are bounded (a broken or hostile sender): on overflow the unit is dropped, the
+// rest of it is skipped, video waits for the next keyframe (PLI)
+void WHEPTransport::CapBuffers(Track& t, uint32_t ts, OutBox& out, int64_t now)
+{
+  static const size_t kMaxVideoAu = 16u << 20, kMaxAudioBuf = 1u << 20;
+  const bool video = t.type == StreamType::Video;
+  if (video ? (t.au.size() <= kMaxVideoAu && t.obuFrag.size() <= kMaxVideoAu) : t.abuf.size() <= kMaxAudioBuf)
+    return;
+  Log(LOG_WARN, std::string(video ? "video access unit" : "audio frame") + " exceeds the size limit: dropped");
+  t.st->droppedUnits++;
+  t.dropAu = true;
+  t.dropTs = ts;
+  if (video)
+  {
+    t.au.clear();
+    t.au.shrink_to_fit();
+    t.obuFrag.clear();
+    t.obuFrag.shrink_to_fit();
+    t.auActive = false;
+    t.fuActive = false;
+    t.obuFragActive = false;
+    m_waitKey = true;
+    t.keyWaitSince = now;
+    if (now - t.lastPli >= 500000)
+    {
+      t.lastPli = now;
+      t.st->pliSent++;
+      out.pli = true;
+    }
+  }
+  else
+  {
+    t.abuf.clear();
+    t.abuf.shrink_to_fit();
+    t.abufOk = false;
+    t.fragGot = t.fragTotal = 0;
+    t.auSize = 0;
+  }
 }
 
 // ---- audio
@@ -6841,6 +7096,13 @@ void WHEPTransport::DepacketizeTs(Track& t, RtpPacket& p, int64_t ext, bool disc
       e.buf.insert(e.buf.end(), pay, pay + pn);
     else
       continue;
+    if (e.buf.size() > (1u << 20)) // a PES packet which never ends (length 0): bounded
+    {
+      e.buf.clear();
+      e.active = false;
+      t.st->droppedUnits++;
+      continue;
+    }
     if (e.active && e.buf.size() >= 6 && (e.buf[4] || e.buf[5]))
     {
       const size_t want = 6 + ((static_cast<size_t>(e.buf[4]) << 8) | e.buf[5]);
@@ -7096,8 +7358,12 @@ static int64_t SrTime0Impl(rtc::RtcpReceivingSession* rr, uint32_t firstTs, int 
 // differed by ~165 s). Two tracks of one session are in sync only if (SR time - arrival time) of their first units
 // agrees; if it differs by more than kSrPlausibleUs the reports are distrusted and the tracks are aligned by their
 // arrival times instead.
-static const int64_t kSrPlausibleUs = 3000000;
 
+// One time base per session. m_syncDom: 0 undecided, 1 "SR domain" (the report NTP clock, shifted by m_domOff), 2 "arrival
+// domain" (local monotonic arrival time of the first unit). A track without a report in the SR domain is placed with the
+// arrival offset of an already running peer (t0 = firstArrival + refOff), so all tracks of a session always share one domain.
+// In the arrival domain every track uses its arrival time until ALL tracks have a report; then TrySrSwitch moves them all
+// to the SR domain at once (the first track keeps its position, the others get the relative skew of the reports).
 bool WHEPTransport::EnsureSync(Track& t, int64_t now)
 {
   if (t.haveSync)
@@ -7105,71 +7371,136 @@ bool WHEPTransport::EnsureSync(Track& t, int64_t now)
   if (!t.haveTs)
     return false;
   const char* name = t.type == StreamType::Video ? "video" : "audio";
-  int64_t tus = SrTime0(t);
+  const int64_t tusSr = SrTime0(t); // NTP domain, 0: no report yet
   const bool timedOut = now - t.firstArrival > int64_t(m_cfg.srWaitMs) * 1000;
-  if (tus != 0)
+  bool allSr = tusSr != 0; // every track which received packets has a report
+  bool implausible = false;
+  bool haveRef = false;
+  int64_t refOff = 0;
+  const int64_t offT = tusSr - t.firstArrival; // SR clock minus the local monotonic clock
+  for (Track* o : AllTracks())
   {
-    const int64_t offT = tus - t.firstArrival; // SR clock minus the local monotonic clock
-    bool implausible = false;
-    bool haveRef = false;
-    int64_t refOff = 0; // the domain of a peer which is already running
-    for (Track* o : AllTracks())
+    if (o == &t || !o->haveTs || o == m_mp2t.get())
+      continue;
+    if (o->haveSync)
     {
-      if (o == &t || !o->haveTs || o == m_mp2t.get())
-        continue;
-      if (o->haveSync)
+      if (!haveRef)
       {
-        if (std::string(o->syncSrc) == "RTCP SR")
-        {
-          haveRef = true;
-          refOff = o->t0us - o->firstArrival;
-          if (std::llabs(offT - refOff) > kSrPlausibleUs)
-            implausible = true;
-        }
-        else if (std::string(o->syncSrc) == "arrival (SR implausible)")
-          implausible = true;
-        continue;
+        haveRef = true;
+        refOff = o->t0us - o->firstArrival;
       }
-      // a peer which got packets but no report yet: wait for it (bounded by the SR wait)
-      int64_t so = SrTime0(*o);
-      if (so == 0)
-      {
-        if (!timedOut)
-          return false;
-      }
-      else if (std::llabs((so - o->firstArrival) - offT) > kSrPlausibleUs)
-        implausible = true;
+      continue;
     }
-    if (implausible)
+    int64_t so = SrTime0(*o);
+    if (so == 0)
+      allSr = false;
+    else if (tusSr != 0 && std::llabs((so - o->firstArrival) - offT) > kSrPlausibleUs)
+      implausible = true;
+  }
+  if (m_syncDom == 0)
+  {
+    if (allSr)
     {
-      if (!m_srImplausibleLogged)
+      if (implausible)
       {
-        m_srImplausibleLogged = true;
+        m_syncDom = 2;
+        m_srDistrust = true;
         Log(LOG_WARN, "RTCP sender reports of the tracks disagree by more than " + std::to_string(kSrPlausibleUs / 1000000) +
                           " s: distrusting them, tracks aligned by arrival time");
       }
-      // continue in the domain of a running peer, else in the arrival clock
-      tus = haveRef ? t.firstArrival + refOff : t.firstArrival;
+      else
+        m_syncDom = 1;
+    }
+    else if (!timedOut)
+      return false; // wait (bounded by the SR wait) for the report of every track
+    else
+      m_syncDom = 2;
+  }
+  int64_t tus;
+  if (m_syncDom == 1)
+  {
+    int64_t cand = tusSr != 0 ? tusSr + m_domOff : 0;
+    if (cand != 0 && haveRef && std::llabs((cand - t.firstArrival) - refOff) > kSrPlausibleUs)
+    {
+      Log(LOG_WARN, std::string(name) + " RTCP sender report disagrees with the other track(s) by more than " +
+                        std::to_string(kSrPlausibleUs / 1000000) + " s: aligned by arrival time");
+      tus = t.firstArrival + refOff;
       t.syncSrc = "arrival (SR implausible)";
     }
-    else
+    else if (cand != 0)
     {
+      tus = cand;
       t.syncSrc = "RTCP SR";
       Log(LOG_INFO, std::string(name) + " time base from RTCP sender report after " +
                         std::to_string((now - t.firstArrival) / 1000) + " ms");
     }
-  }
-  else if (timedOut)
-  {
-    tus = t.firstArrival;
-    t.syncSrc = "arrival (NO SR)";
-    Log(LOG_WARN, std::string(name) + " time base from arrival time (no RTCP sender report in time): A/V sync not guaranteed");
+    else
+    {
+      // same domain as the running peer; the late report moves it (WorkerLoop)
+      tus = haveRef ? t.firstArrival + refOff : t.firstArrival;
+      t.syncSrc = "arrival (NO SR)";
+      Log(LOG_WARN, std::string(name) + " time base from arrival time (no RTCP sender report in time)");
+    }
   }
   else
-    return false;
+  {
+    tus = t.firstArrival;
+    t.syncSrc = tusSr != 0 ? "arrival (SR pending)" : "arrival (NO SR)";
+    if (tusSr == 0)
+      Log(LOG_WARN, std::string(name) + " time base from arrival time (no RTCP sender report in time): all tracks use arrival "
+                                        "time until every track has a report");
+  }
   t.t0us = tus;
   t.haveSync = true;
   return true;
+}
+
+// Arrival domain -> SR domain, once every synchronised track has a sender report: all tracks at once, so that no two
+// tracks are ever in different clock domains. Caller holds m_mutex.
+void WHEPTransport::TrySrSwitch(int64_t now)
+{
+  if (m_syncDom != 2 || m_srDistrust)
+    return;
+  std::vector<Track*> ts;
+  for (Track* o : AllTracks())
+    if (o->haveSync && o != m_mp2t.get() && std::string(o->syncSrc).rfind("arrival", 0) == 0)
+      ts.push_back(o);
+  if (ts.empty())
+    return;
+  std::vector<int64_t> sr;
+  int64_t lo = INT64_MAX, hi = INT64_MIN;
+  for (Track* o : ts)
+  {
+    int64_t v = SrTime0(*o);
+    if (v == 0)
+      return; // not all reports there yet
+    sr.push_back(v);
+    int64_t off = v - o->firstArrival;
+    lo = std::min(lo, off);
+    hi = std::max(hi, off);
+  }
+  if (hi - lo > kSrPlausibleUs)
+  {
+    m_srDistrust = true;
+    Log(LOG_WARN, "RTCP sender reports of the tracks disagree by more than " + std::to_string(kSrPlausibleUs / 1000000) +
+                      " s: staying with arrival time");
+    return;
+  }
+  const int64_t refSrOff = sr[0] - ts[0]->firstArrival;
+  m_domOff = -refSrOff;
+  for (size_t i = 0; i < ts.size(); i++)
+  {
+    Track* o = ts[i];
+    int64_t nt0 = sr[i] + m_domOff;
+    Log(LOG_INFO, std::string(o->type == StreamType::Video ? "video" : "audio") +
+                      " time base moved to the RTCP sender report by " + std::to_string((nt0 - o->t0us) / 1000) + " ms");
+    o->t0us = nt0;
+    o->syncSrc = "RTCP SR";
+    auto sy = o->rr ? o->rr->getSyncTimestamps() : rtc::RtcpReceivingSession::SyncTimestamps{};
+    o->lastSrNtp = sy.ntpTimestamp;
+  }
+  m_syncDom = 1;
+  (void)now;
 }
 
 // A unit far ahead of the last one on the timeline, without a new timeline segment announced yet
@@ -7214,15 +7545,26 @@ bool WHEPTransport::HoldForSegment(Track& t, int64_t ext, int64_t now)
   return true;
 }
 
-void WHEPTransport::EmitUnit(Track& t, EsPacket&& pkt, int64_t ext, bool hasOff, int32_t off, int64_t now)
+// Units waiting for the time base or a timeline segment: bounded in count and bytes (the oldest go first)
+void WHEPTransport::PushPending(Track& t, EsPacket&& pkt, int64_t ext, bool hasOff, int32_t off)
 {
-  if (!Ready(t, now))
+  static const size_t kMaxPendingBytes = 32u << 20;
+  t.pending.push_back(Track::Out{std::move(pkt), ext, hasOff, off});
+  size_t bytes = 0;
+  if (t.pending.size() > 16)
+    for (const auto& q : t.pending)
+      bytes += q.pkt.data.size();
+  while (t.pending.size() > 600 || (bytes > kMaxPendingBytes && t.pending.size() > 1))
   {
-    if (t.pending.size() > 600)
-      t.pending.pop_front();
-    t.pending.push_back(Track::Out{std::move(pkt), ext, hasOff, off});
-    return;
+    bytes -= std::min(bytes, t.pending.front().pkt.data.size());
+    t.pending.pop_front();
+    t.st->droppedUnits++;
   }
+}
+
+// the one routine which hands queued units on (EmitUnit and the worker): honours HoldForSegment
+void WHEPTransport::DrainPending(Track& t, int64_t now)
+{
   while (!t.pending.empty())
   {
     if (HoldForSegment(t, t.pending.front().ext, now))
@@ -7232,11 +7574,19 @@ void WHEPTransport::EmitUnit(Track& t, EsPacket&& pkt, int64_t ext, bool hasOff,
     t.holdSince = 0;
     FinalizeUnit(t, std::move(o.pkt), o.ext, o.hasOff, o.off);
   }
+}
+
+void WHEPTransport::EmitUnit(Track& t, EsPacket&& pkt, int64_t ext, bool hasOff, int32_t off, int64_t now)
+{
+  if (!Ready(t, now))
+  {
+    PushPending(t, std::move(pkt), ext, hasOff, off);
+    return;
+  }
+  DrainPending(t, now);
   if (!t.pending.empty() || HoldForSegment(t, ext, now))
   {
-    if (t.pending.size() > 600)
-      t.pending.pop_front();
-    t.pending.push_back(Track::Out{std::move(pkt), ext, hasOff, off});
+    PushPending(t, std::move(pkt), ext, hasOff, off);
     return;
   }
   t.holdSince = 0;
@@ -7380,6 +7730,56 @@ int WHEPTransport::SelfTest(std::string& out)
   check(ok && vi.width == 1280 && vi.height == 720, b);
   static const uint8_t slB[] = {0x41, 0x9a, 0x24}; // slice: first_mb 0, slice_type ue
   (void)slB;
+  // SPS sanity: a crop larger than the picture is rejected, not handed on as a negative / huge size
+  {
+    static const uint8_t cropSps[] = {0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x6c,
+                                      0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x1e, 0x07, 0x8c, 0x18, 0xcb};
+    uint8_t bad[sizeof(cropSps)];
+    memcpy(bad, cropSps, sizeof(bad));
+    for (size_t i = 8; i < 14; i++) // garbage in the size / crop fields
+      bad[i] = 0xff;
+    VideoInfo v2;
+    check(!ParseSps(bad, sizeof(bad), v2) || (v2.width >= 16 && v2.height >= 16), "sps with garbage: no negative size");
+  }
+  // RTP receive path: SSRC lock, RFC 3550 A.1 probation, access unit caps
+  {
+    Config cfg;
+    WHEPTransport t(cfg);
+    OutBox out;
+    RtpPacket p;
+    Track& v = *t.m_video;
+    auto pk = [&](uint32_t ssrc, uint16_t seq, int pt = 96)
+    {
+      p = RtpPacket();
+      p.pt = static_cast<uint8_t>(pt);
+      p.seq = seq;
+      return t.AcceptRtp(v, ssrc, p, out, 1000);
+    };
+    t.m_videoPts[96] = VideoFmt();
+    check(!pk(0x77, 1, 97) && !v.haveSsrc, "rtp: RTX payload type does not lock the SSRC");
+    check(pk(0xA, 100) && v.haveSsrc && v.ssrc == 0xA, "rtp: first packet locks the SSRC");
+    check(!pk(0xB, 5) && !pk(0xB, 6) && v.ssrc == 0xA, "rtp: new SSRC is on probation");
+    check(!pk(0xB, 5) && !pk(0xB, 9) && !pk(0xB, 10) && v.ssrc == 0xA, "rtp: probation needs consecutive numbers");
+    check(pk(0xB, 11) && v.ssrc == 0xB && !v.started && out.pli, "rtp: restarted stream is taken after 3 packets");
+    v.started = true;
+    v.highExt = (int64_t(16) << 16) + 200;
+    check(pk(0xB, 190) && pk(0xB, 250), "rtp: reordering / small gaps stay on the track");
+    check(!pk(0xB, 40000) && !pk(0xB, 40001), "rtp: a sequence jump is on probation");
+    check(pk(0xB, 40002) && !v.started, "rtp: sequence jump resynchronizes");
+    v.started = true;
+    v.highExt = (int64_t(16) << 16) + 40002;
+    check(!pk(0xB, 30000) && !pk(0xB, 30001) && pk(0xB, 30002) && !v.started, "rtp: backward jump resynchronizes too");
+    // buffer caps
+    v.au.assign((16u << 20) + 10, 1);
+    v.auActive = true;
+    OutBox o2;
+    t.CapBuffers(v, 1234, o2, 5000000);
+    check(v.au.empty() && !v.auActive && v.dropAu && v.dropTs == 1234 && o2.pli, "caps: oversized video AU dropped, PLI");
+    Track& a = *t.m_audio;
+    a.abuf.assign((1u << 20) + 10, 1);
+    t.CapBuffers(a, 77, o2, 5000000);
+    check(a.abuf.empty() && a.dropAu, "caps: oversized audio buffer dropped");
+  }
   return fails;
 }
 

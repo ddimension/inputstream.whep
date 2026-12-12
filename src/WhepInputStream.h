@@ -11,6 +11,7 @@
 #include <kodi/addon-instance/Inputstream.h>
 
 #include <memory>
+#include <mutex>
 
 class ATTR_DLL_LOCAL CWhepInputStream : public kodi::addon::CInstanceInputStream
 {
@@ -41,5 +42,13 @@ public:
   bool PosTime(int ms) override;
 
 private:
-  std::unique_ptr<whepis::Session> m_session;
+  // the Kodi threads (player, demuxer, UI: GetTimes / GetTime) call in concurrently: Close() must not free the session
+  // under one of them, every entry takes a reference
+  std::shared_ptr<whepis::Session> Sess()
+  {
+    std::lock_guard<std::mutex> lk(m_sessMutex);
+    return m_sess;
+  }
+  std::mutex m_sessMutex;
+  std::shared_ptr<whepis::Session> m_sess;
 };

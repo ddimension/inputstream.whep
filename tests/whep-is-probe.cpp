@@ -2,6 +2,8 @@
 //   Open -> GetStreamIds/GetStream -> OpenStream(selected) + EnableStream(false) for the rest -> DemuxRead loop,
 //   optional PosTime (seek), pause/resume, stream change handling. SPDX-License-Identifier: GPL-2.0-or-later
 #include "WhepSession.h"
+#include <memory>
+#include <atomic>
 
 #include <chrono>
 #include <cstdio>
@@ -33,6 +35,7 @@ static void ListStreams(Session& s, std::vector<StreamInfo>& st)
 
 int main(int argc, char** argv)
 {
+  int stress = 0;
   Params p;
   int secs = 6, verbose = 1;
   std::string select; // language of the audio track Kodi "selects"
@@ -75,12 +78,77 @@ int main(int argc, char** argv)
     else if (a == "--expect-audio") expectAudio = atoi(nx().c_str());
     else if (a == "--zap") zap = nx();
     else if (a == "--prepare") prepare = nx();
+    else if (a == "--stress") stress = atoi(nx().c_str());
     else if (a == "-v") verbose = 3;
   }
   if (p.url.empty())
   {
     fprintf(stderr, "usage: whep-is-probe --url http://host:port/whep/channel/14 [--select deu] [--seek ms] [--pause] [--secs N] [--best] [-v]\n");
     return 2;
+  }
+  if (stress > 0)
+  {
+    // fast open / close loop with a second thread poking the session the way Kodi's other threads do (abort during the
+    // open, GetTimes / GetTime from the UI): crashes and sanitizer reports are the result
+    int okc = 0, abortedc = 0;
+    unsigned seed = 12345;
+    auto rnd = [&](int n) { seed = seed * 1103515245u + 12345u; return static_cast<int>((seed >> 16) % static_cast<unsigned>(n)); };
+    auto t00 = std::chrono::steady_clock::now();
+    for (int i = 0; i < stress; i++)
+    {
+      auto s2 = std::make_shared<Session>(p, [&](int lvl, const std::string& m) { if (lvl <= verbose) fprintf(stderr, "[%d] %s\n", lvl, m.c_str()); });
+      std::atomic<bool> stop{false};
+      const int abortAfter = rnd(3) == 0 ? rnd(1200) : -1;
+      std::thread poker(
+          [&]
+          {
+            auto t0 = std::chrono::steady_clock::now();
+            bool done = false;
+            while (!stop)
+            {
+              double b, e;
+              long long st;
+              s2->GetTimes(b, e, st);
+              s2->TimeMs();
+              s2->TotalTimeMs();
+              s2->CanSeek();
+              s2->IsTimeshifting();
+              if (!done && abortAfter >= 0 && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(abortAfter))
+              {
+                s2->Abort();
+                done = true;
+              }
+              std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+          });
+      std::string e;
+      bool ok = s2->Open(e);
+      if (ok)
+      {
+        okc++;
+        auto st0 = std::chrono::steady_clock::now();
+        const int ms = rnd(400);
+        while (std::chrono::steady_clock::now() - st0 < std::chrono::milliseconds(ms))
+        {
+          Packet pk;
+          s2->Read(pk);
+        }
+      }
+      else
+        abortedc++;
+      auto c0 = std::chrono::steady_clock::now();
+      s2->Close();
+      const double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+      if (cms > 500)
+        printf("iteration %d: Close took %.0f ms\n", i, cms);
+      stop = true;
+      poker.join();
+      s2.reset();
+    }
+    printf("stress: %d iterations (%d opened, %d failed / aborted) in %.1f s\n", stress, okc, abortedc,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t00).count());
+    Session::ShutdownPool();
+    return 0;
   }
   if (!zap.empty())
   {
@@ -249,6 +317,7 @@ done:
            (unsigned long long)st.audio.rtpPackets, (unsigned long long)st.audio.units);
   }
   s.Close();
+  Session::ShutdownPool(); // the teardown (DELETE) runs on a helper thread: wait for it
   for (auto& i : st)
   {
     if (!expectVideo.empty() && i.video && i.codec != expectVideo)

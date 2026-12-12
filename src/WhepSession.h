@@ -159,6 +159,8 @@ private:
   bool EnsureTimeshift();
   void ResetStream();
   void Detach();
+  std::string PoolKey(const std::string& base) const;
+  std::shared_ptr<Link> LinkRef(); ///< copy for threads other than the one which opens / closes
   w::WHEPTransport* Tr() { return m_tr; }
   unsigned PidOfMid(const std::string& mid);
   void Rebuild(const w::EsPacket* video);
@@ -170,6 +172,7 @@ private:
 
   Params m_p;
   LogFn m_log;
+  std::mutex m_linkMutex; ///< guards m_link (writers: Open / Close / Detach; readers on other threads: LinkRef)
   std::shared_ptr<Link> m_link;
   w::WHEPTransport* m_tr = nullptr; ///< the link's transport
   std::string m_recId, m_channel, m_base;
