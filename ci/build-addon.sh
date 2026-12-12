@@ -45,6 +45,8 @@ cmake -S "$XBMC/cmake/addons" -B "$BUILD" -G "Unix Makefiles" \
   -DCMAKE_INSTALL_PREFIX="$INSTALL" -DPACKAGE_ZIP=1
 cmake --build "$BUILD" -j"$JOBS"
 echo "== build done"
+# the host build is only a compile check (the library has no lib prefix there, nothing is packaged)
+[ "$TARGET" = android-armv7 ] || exit 0
 
 rm -rf "$DIST"; mkdir -p "$DIST"
 cp -a "$INSTALL/$ADDON" "$DIST/$ADDON"
