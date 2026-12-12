@@ -1,3 +1,15 @@
+v1.8.3
+- tvheadend: several video codecs in one session (RFC 3264 / RFC 8829). With H.265 offered next to H.264 the server
+  answers with both payload types in the video m-line and sends each channel in its own codec, switching the payload
+  type at a tune without transcoding. The depacketizer follows the payload type (new codec: parameter sets and
+  extradata anew, wait for a keyframe); the session codec is the first codec of the answer. A server which answers with
+  H.265 only still gets a new session for an H.264 channel. New property offer_h265 (default true)
+- tvheadend: subscription progress. The client announces the capability "status"; the server then reports the state of
+  the tune (tuning, grace period, no descrambler, retrying on another adapter, no input, gave up) in "status" events.
+  While it reports progress the wait for the first picture goes on (at most 20 s, WHEPTransport::kTuneWaitCapMs)
+  instead of giving up after 3 / 5 s; a server which gave up ends the wait at once. A server without status events is
+  waited for the old 3 / 5 s. API: StatusEvent, SetStatusCallback(), TuneProgress(), TuneStatusText()
+
 v1.8.2
 - Media is always encrypted; the NULL SRTP option was removed
 

@@ -291,6 +291,7 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   cfg.trickle = p.trickle;
   cfg.lowLatency = p.lowLatency;
   cfg.bandwidthAdaptation = p.bandwidthAdaptation;
+  cfg.offerH265 = p.offerH265;
   cfg.profile = p.profile;
   cfg.headers = headers;
   if (p.lowLatency)
@@ -350,6 +351,13 @@ static void RouteCallbacks(Link* l)
                       if (Session* o = l->owner)
                         o->OnStop(r);
                     });
+  t.SetStatusCallback([l](const w::StatusEvent&)
+                      {
+                        // a tune the server gave up wakes the waiting open
+                        std::lock_guard<std::mutex> lk(l->callMutex);
+                        if (Session* o = l->owner)
+                          o->OnTuneStatus();
+                      });
   t.SetAudioSetCallback([l](const std::vector<w::AudioStream>& s)
                         {
                           std::lock_guard<std::mutex> lk(l->callMutex);
@@ -376,7 +384,7 @@ std::string Session::PoolKey(const std::string& base) const
 {
   std::string k = base + "|" + m_p.user + "|" + m_p.bearer + "|" + m_p.pass + "|" + (m_p.tlsVerify ? "v" : "n") + "|" +
                   m_p.caFile + "|" + m_p.audioLang + "|" + m_p.profile + "|" +
-                  (m_p.allTracks ? "all" : "best") + "|" + (m_p.bandwidthAdaptation ? "b" : "-") + "|" +
+                  (m_p.allTracks ? "all" : "best") + "|" + (m_p.bandwidthAdaptation ? "b" : "-") + (m_p.offerH265 ? "h" : "-") + "|" +
                   (m_p.lowLatency ? "l" : "-") + "|" + m_p.mode;
   for (const auto& i : m_p.iceServers)
     k += "|" + i;
@@ -468,19 +476,41 @@ bool Session::WaitForMedia(int timeoutMs, bool allowReconnect, bool& codecMismat
 {
   std::unique_lock<std::mutex> lk(m_mutex);
   codecMismatch = false;
-  m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                [&]
-                {
-                  // an H.265 session cannot carry an H.264 channel: the server answers with a start event
-                  // without video; a new session (new POST) lets it choose the codec again
-                  if (allowReconnect && m_noVideoStart && !m_streamsReady && m_tr &&
-                      m_tr->SessionVideoCodec() == w::Codec::H265)
-                    return true;
-                  return m_streamsReady || m_aborted.load() || m_failed;
-                });
+  // A server which answered with H.265 only cannot carry an H.264 channel (the start event has no video): a new
+  // session (new POST) lets it choose the codec again. With both codecs in the answer there is no mismatch: the
+  // server switches the payload type.
+  auto mismatch = [&] {
+    return allowReconnect && m_noVideoStart && !m_streamsReady && m_tr && m_tr->SessionVideoCodec() == w::Codec::H265 &&
+           !m_tr->SessionOffersCodec(w::Codec::H264);
+  };
+  auto done = [&] { return mismatch() || m_streamsReady || m_aborted.load() || m_failed || (m_tr && m_tr->TuneProgress() < 0); };
+  // While the server reports progress for the tune (tuning, grace period, descrambler / tuner retries: event
+  // "status"), the wait goes on up to kTuneWaitCapMs. An old server (no status) is waited for timeoutMs.
+  const auto t0 = std::chrono::steady_clock::now();
+  auto deadline = t0 + std::chrono::milliseconds(timeoutMs);
+  bool logged = false;
+  for (;;)
+  {
+    m_cv.wait_until(lk, deadline, done);
+    if (done())
+      break;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < deadline)
+      continue;
+    const auto cap = t0 + std::chrono::milliseconds(w::WHEPTransport::kTuneWaitCapMs);
+    if (!m_tr || m_tr->TuneProgress() <= 0 || now >= cap)
+      break;
+    if (!logged)
+    {
+      logged = true;
+      Log(2, "whep: no media after " + std::to_string(timeoutMs) + " ms, the server reports: " + m_tr->TuneStatusText() +
+                 ": waiting (up to " + std::to_string(w::WHEPTransport::kTuneWaitCapMs) + " ms)");
+    }
+    deadline = std::min(cap, now + std::chrono::milliseconds(1000));
+  }
   if (m_streamsReady)
     return true;
-  codecMismatch = allowReconnect && m_noVideoStart && m_tr && m_tr->SessionVideoCodec() == w::Codec::H265;
+  codecMismatch = mismatch();
   return false;
 }
 
@@ -937,6 +967,12 @@ void Session::OnStart(const w::StartEvent& ev)
       }
     }
   }
+  m_cv.notify_all();
+}
+
+void Session::OnTuneStatus()
+{
+  std::lock_guard<std::mutex> lk(m_mutex);
   m_cv.notify_all();
 }
 

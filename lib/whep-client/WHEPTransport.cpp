@@ -2701,6 +2701,10 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
     for (const auto& e : c->a)
       if (e.s == "timeshift")
         m_serverTimeshift = true;
+  {
+    std::lock_guard<std::mutex> lk(m_ctlMutex);
+    m_statusOn = std::find(m_accepted.begin(), m_accepted.end(), "status") != m_accepted.end();
+  }
   if (!m_cfg.recordingId.empty())
     m_serverTimeshift = true; // a recording is seekable / pausable by definition
   if (wantReneg)
@@ -2714,6 +2718,28 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
     Log(LOG_INFO, std::string("audio renegotiation: ") + (acc ? "accepted by the server" : "not accepted (fast-start audio only)"));
   }
   return true;
+}
+
+bool WHEPTransport::SessionOffersCodec(Codec c)
+{
+  std::lock_guard<std::mutex> lk(m_mutex);
+  for (const auto& kv : m_videoPts)
+    if (kv.second.codec == c)
+      return true;
+  return false;
+}
+
+std::string WHEPTransport::TuneStatusText()
+{
+  std::lock_guard<std::mutex> lk(m_infoMutex);
+  return m_statusText;
+}
+
+void WHEPTransport::ResetTuneProgress()
+{
+  m_tuneProgress = 0;
+  std::lock_guard<std::mutex> lk(m_infoMutex);
+  m_statusText.clear();
 }
 
 std::vector<std::string> WHEPTransport::AcceptedCaps()
@@ -3914,6 +3940,27 @@ void WHEPTransport::OnControl(const std::string& text)
     if (m_onSignal)
       m_onSignal(s);
   }
+  else if (type == "status")
+  {
+    StatusEvent s;
+    s.epoch = static_cast<uint32_t>(j.Num_("epoch", 0));
+    s.status = j.Str_("status");
+    s.subscriptionError = j.Str_("subscriptionError");
+    s.text = j.Str_("text");
+    s.graceTimeout = static_cast<int>(j.Num_("graceTimeout", -1));
+    s.progress = j.Get("progress") ? j.Bool_("progress") : true;
+    m_statusOn = true;
+    {
+      std::lock_guard<std::mutex> lk(m_infoMutex);
+      m_statusText = s.status + (s.subscriptionError.empty() ? "" : " (" + s.subscriptionError + ")");
+    }
+    m_tuneProgress = s.progress ? 1 : -1;
+    Log(LOG_INFO, "subscription status: " + s.status + (s.subscriptionError.empty() ? "" : " / " + s.subscriptionError) +
+                      (s.graceTimeout >= 0 ? ", grace " + std::to_string(s.graceTimeout) + " s" : "") +
+                      (s.progress ? " (the server is working on it)" : " (the server gave up)"));
+    if (m_onStatus)
+      m_onStatus(s);
+  }
   else if (type == "descramble")
   {
     DescrambleEvent d;
@@ -4249,6 +4296,7 @@ bool WHEPTransport::Tune(const std::string& channel, const std::string& profile,
     f += ",\"profile\":" + JsonEscape(profile);
   Json reply;
   m_tuned = true;
+  ResetTuneProgress();
   int64_t prevKeyWait;
   {
     std::lock_guard<std::mutex> lk(m_mutex);

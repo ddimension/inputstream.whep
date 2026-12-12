@@ -195,6 +195,17 @@ struct DescrambleEvent
   std::string cardsystem, reader, from, protocol;
 };
 
+/// Server "status" event (the HTSP subscriptionStatus / subscriptionGrace of the subscription of a tune): status is a
+/// token (tuning, grace, noDescrambler, scrambled, noInput, retrying, packets), subscriptionError the HTSP error name.
+/// progress: the server keeps working on the tune (tuning, descrambling, retrying on another adapter), the client waits.
+struct StatusEvent
+{
+  uint32_t epoch = 0;
+  std::string status, subscriptionError, text;
+  int graceTimeout = -1; ///< seconds, -1 if not given
+  bool progress = true;
+};
+
 /// Timeshift state, positions in the 90 kHz ticks of the emitted EsPacket::dts timeline
 struct TimeshiftInfo
 {
@@ -278,7 +289,7 @@ struct Config
   /// tvheadend stream profile of the POST (?profile=) ("" / "auto": the server chooses by the offer)
   std::string profile;
   bool channelPost = false; ///< POST /whep/channel/<ch> (first channel) instead of POST /whep/session + tune
-  std::vector<std::string> caps{"bframes", "noidr", "audio-passthrough", "audio-tracks", "timeshift"};
+  std::vector<std::string> caps{"bframes", "noidr", "audio-passthrough", "audio-tracks", "timeshift", "status"};
   /// announce "renegotiation": the server then offers one audio m-line per audio stream (SDP offer/answer over the
   /// control channel) and the client chooses by its answer which of them are sent
   bool renegotiation = true;
@@ -355,6 +366,7 @@ public:
   using LogCb = std::function<void(int level, const std::string& msg)>; // 0 error .. 3 debug
   using SignalCb = std::function<void(const SignalEvent&)>;
   using DescrambleCb = std::function<void(const DescrambleEvent&)>;
+  using StatusCb = std::function<void(const StatusEvent&)>;
 
   void SetPacketCallback(PacketCb cb) { m_onPacket = std::move(cb); }
   void SetStartCallback(StartCb cb) { m_onStart = std::move(cb); }
@@ -362,6 +374,8 @@ public:
   /// tvheadend control channel events "signal" / "descramble" (called from the control thread)
   void SetSignalCallback(SignalCb cb) { m_onSignal = std::move(cb); }
   void SetDescrambleCallback(DescrambleCb cb) { m_onDescramble = std::move(cb); }
+  /// tvheadend control channel event "status" (progress of the subscription of a tune, see StatusEvent)
+  void SetStatusCallback(StatusCb cb) { m_onStatus = std::move(cb); }
   void SetLogCallback(LogCb cb) { m_log = std::move(cb); }
   void SetAudioSetCallback(AudioSetCb cb) { m_onAudioSet = std::move(cb); }
   /// Feed a control channel message as if the server had sent it (host tests of the event parsing)
@@ -415,8 +429,22 @@ public:
   /// The caps the server accepted in hello (empty if it did not say).
   std::vector<std::string> AcceptedCaps();
   bool PtsOffsetNegotiated() const { return m_ptsExtId > 0; }
-  /// Video codec of the session (fixed by the answer to the POST).
+  /// Video codec the session starts with (the first one of the answer's video m-line). The server may switch to
+  /// another payload type of the m-line at any tune (RFC 3264 / RFC 8829), see SessionOffersCodec().
   Codec SessionVideoCodec() const { return m_sessionVideo; }
+  /// true if the answer's video m-line carries the codec
+  bool SessionOffersCodec(Codec c);
+  /// Subscription progress of the current tune (event "status"): the longest a tune is waited for while the server
+  /// reports progress.
+  static constexpr int kTuneWaitCapMs = 20000;
+  /// true if the server sends "status" events (accepted in hello, or one has arrived)
+  bool StatusSupported() const { return m_statusOn; }
+  /// 1: the server reports it is working on the tune, -1: it gave up, 0: nothing reported (an old server, or no status yet)
+  int TuneProgress() const { return m_tuneProgress; }
+  /// the last status token / text of the tune ("" if none)
+  std::string TuneStatusText();
+  /// forget the status of the previous tune (before a tune request)
+  void ResetTuneProgress();
   /// true if the last POST/DELETE was authorized by a ticket
   bool UsedTicket() const { return m_usedTicket; }
   /// generic WHEP session: the resource URL (Location of the 201, absolute), the ETag, the ICE servers of the Link headers
@@ -525,6 +553,10 @@ private:
   StartCb m_onStart;
   SignalCb m_onSignal;
   DescrambleCb m_onDescramble;
+  StatusCb m_onStatus;
+  std::atomic<bool> m_statusOn{false};
+  std::atomic<int> m_tuneProgress{0};
+  std::string m_statusText; ///< guarded by m_infoMutex
   StopCb m_onStop;
   LogCb m_log;
   AudioSetCb m_onAudioSet;
