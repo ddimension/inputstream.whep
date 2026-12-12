@@ -16,13 +16,19 @@ static void ListStreams(Session& s, std::vector<StreamInfo>& st)
 {
   st = s.Streams();
   for (const auto& i : st)
-    printf("  stream %u %s %s %dx%d aspect %.3f ch %d lang '%s' name '%s'%s%s%s%s\n", i.id, i.video ? "video" : "audio",
+    printf("  stream %u %s %s %dx%d aspect %.3f ch %d lang '%s' name '%s'%s%s%s%s\n", i.id,
+           i.video ? "video" : (i.subtitle ? "subtitle" : (i.teletext ? "teletext" : "audio")),
            i.codec.c_str(), i.width, i.height, i.aspect, i.channels, i.lang.c_str(), i.name.c_str(),
            i.isDefault ? " [default]" : "", i.visualImpaired ? " [visual-impaired]" : "",
            i.hearingImpaired ? " [hearing-impaired]" : "", i.accepted ? "" : " [declined]");
   for (const auto& i : st)
     if (!i.extradata.empty())
-      printf("    stream %u extradata %zu bytes\n", i.id, i.extradata.size());
+    {
+      printf("    stream %u extradata %zu bytes:", i.id, i.extradata.size());
+      for (size_t k = 0; k < i.extradata.size() && k < 8 && !i.video; k++)
+        printf(" %02x", i.extradata[k]);
+      printf("\n");
+    }
 }
 
 int main(int argc, char** argv)
@@ -34,7 +40,8 @@ int main(int argc, char** argv)
   int seekAfter = 2;
   bool pause = false;
   int expectAudio = -1;
-  std::string zap, prepare, expectVideo, expectAudioCodec, dumpFile;
+  std::string zap, prepare, expectVideo, expectAudioCodec, dumpFile, dumpData;
+  bool wantSubs = true;
   for (int i = 1; i < argc; i++)
   {
     std::string a = argv[i];
@@ -51,6 +58,9 @@ int main(int argc, char** argv)
     else if (a == "--trickle") p.trickle = atoi(nx().c_str()); // 0 / 1
     else if (a == "--codecs") { std::string l = nx(), it; for (char c : l + ",") { if (c == ',') { if (!it.empty()) p.videoCodecs.push_back(it); it.clear(); } else it += c; } }
     else if (a == "--dump") dumpFile = nx(); // video packets: raw (Annex-B / OBU) or .ivf (VP8 / VP9 / AV1)
+    else if (a == "--dump-data") dumpData = nx(); // subtitle / teletext packets: <prefix>.<stream id>.bin (payloads) and .idx (dts ms, size)
+    else if (a == "--no-data") wantSubs = false;
+    else if (a == "--start-ms") p.startMs = atoll(nx().c_str());
     else if (a == "--expect-video") expectVideo = nx();
     else if (a == "--expect-audio-codec") expectAudioCodec = nx();
     else if (a == "--no-encrypt") p.encrypt = false;
@@ -114,16 +124,16 @@ int main(int argc, char** argv)
   std::vector<StreamInfo> st;
   ListStreams(s, st);
   int nAudio = 0;
-  for (auto& i : st) nAudio += !i.video;
+  for (auto& i : st) nAudio += !i.video && !i.subtitle && !i.teletext;
 
   // Kodi: OpenStream for the chosen video / audio track, EnableStream(false) for the others
   auto choose = [&]() {
     unsigned chosen = 0;
     for (auto& i : st)
-      if (!i.video && (select.empty() ? chosen == 0 : i.lang == select) && !chosen) chosen = i.id;
+      if (!i.video && !i.subtitle && !i.teletext && (select.empty() ? chosen == 0 : i.lang == select) && !chosen) chosen = i.id;
     for (auto& i : st)
     {
-      if (i.video || i.id == chosen) s.OpenStream(i.id);
+      if (i.video || i.id == chosen || ((i.subtitle || i.teletext) && wantSubs)) s.OpenStream(i.id);
       else s.EnableStream(i.id, false);
     }
     printf("selected audio stream %u\n", chosen);
@@ -190,6 +200,19 @@ int main(int argc, char** argv)
         else
         {
           count[pk.streamId]++;
+          if (!dumpData.empty() && pk.streamId >= 2000)
+          {
+            static std::map<int, FILE*> bin, idx;
+            if (!bin.count(pk.streamId))
+            {
+              bin[pk.streamId] = fopen((dumpData + "." + std::to_string(pk.streamId) + ".bin").c_str(), "wb");
+              idx[pk.streamId] = fopen((dumpData + "." + std::to_string(pk.streamId) + ".idx").c_str(), "w");
+            }
+            fwrite(pk.data.data(), 1, pk.data.size(), bin[pk.streamId]);
+            fprintf(idx[pk.streamId], "%.1f %.1f %zu\n", pk.dts / 1000, pk.ptsValid ? pk.pts / 1000 : -1.0, pk.data.size());
+            fflush(bin[pk.streamId]);
+            fflush(idx[pk.streamId]);
+          }
           if (dump && pk.streamId == 1000)
           {
             if (ivf) { unsigned char fh[12] = {0}; uint32_t n = (uint32_t)pk.data.size(); memcpy(fh, &n, 4); uint64_t ts = dumpFrames; memcpy(fh + 4, &ts, 8); fwrite(fh, 1, 12, dump); }
@@ -207,7 +230,7 @@ done:
   for (auto& kv : count)
   {
     printf("  stream %d: %ld packets, dts %.0f .. %.0f ms\n", kv.first, kv.second, first[kv.first], last[kv.first]);
-    if (kv.first != 1000) audioWithData++;
+    if (kv.first != 1000 && kv.first < 2000) audioWithData++;
   }
   auto rej = s.RejectedMids();
   printf("declined mids:");

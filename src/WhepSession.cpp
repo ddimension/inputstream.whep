@@ -18,6 +18,7 @@ namespace
 {
 constexpr unsigned PID_VIDEO = 1000;
 constexpr unsigned PID_AUDIO_BASE = 1100; // m-line "audio" = 1100, "tvh-aN" = 1100 + N
+constexpr unsigned PID_DATA_BASE = 2000; // subtitle / teletext streams of the MP2T track: 2000 + the PID of the transport stream
 constexpr size_t MAX_BUFFER_BYTES = 24 * 1024 * 1024;
 
 inline double TicksToStreamTime(int64_t t90k)
@@ -31,6 +32,7 @@ const char* CodecName(w::Codec c)
   {
     case w::Codec::H264: return "h264";
     case w::Codec::H265: return "hevc";
+    case w::Codec::Mpeg2: return "mpeg2video";
     case w::Codec::Mpa: return "mp2";
     case w::Codec::Ac3: return "ac3";
     case w::Codec::Eac3: return "eac3";
@@ -191,6 +193,7 @@ void Session::ResetStream()
   std::lock_guard<std::mutex> lk(m_mutex);
   m_streams.clear();
   m_aset.clear();
+  m_dataStreams.clear();
   m_disabled.clear();
   m_unwanted.clear();
   m_selectionKnown = false;
@@ -544,6 +547,20 @@ bool Session::Open(std::string& error)
   m_open = true;
   if (!m_recording && !m_generic && !m_p.prepare.empty())
     m_tr->Prepare(m_p.prepare);
+  if (m_recording && m_p.startMs > 0)
+  {
+    // catch-up: the programme starts inside the recording (pre-padding): continue there, before Kodi reads the first packet
+    double sp = 0;
+    bool ok = false;
+    for (int i = 0; i < 30 && !ok && !m_aborted.load(); i++)
+    {
+      if (m_tr->GetTimeshift().valid || i >= 25)
+        ok = SeekMs(static_cast<double>(m_p.startMs), sp);
+      if (!ok)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the first timeline event of the stream
+    }
+    Log(ok ? 2 : 1, std::string("whep: start offset ") + std::to_string(m_p.startMs) + " ms: " + (ok ? "ok" : "seek failed, playing from the start"));
+  }
   return true;
 }
 
@@ -762,6 +779,32 @@ void Session::Rebuild(const w::EsPacket*)
     first = false;
     m_streams.push_back(a);
   }
+  // DVB subtitles and teletext of the MP2T track (the AIT has no Kodi stream type: HbbTV is not supported by Kodi)
+  for (const auto& d : m_dataStreams)
+  {
+    if (d.kind == w::DataStream::Ait)
+      continue;
+    StreamInfo s;
+    s.id = PID_DATA_BASE + static_cast<unsigned>(d.pid);
+    if (d.kind == w::DataStream::Subtitle)
+    {
+      s.subtitle = true;
+      s.codec = "dvbsub";
+      s.lang = d.lang.substr(0, 3);
+      s.hearingImpaired = d.subtitlingType >= 0x20 && d.subtitlingType <= 0x25;
+      // FFmpeg's dvbsub decoder: composition_page_id and ancillary_page_id, 16 bit big endian each
+      s.extradata = {static_cast<uint8_t>(d.compositionId >> 8), static_cast<uint8_t>(d.compositionId),
+                     static_cast<uint8_t>(d.ancillaryId >> 8), static_cast<uint8_t>(d.ancillaryId)};
+    }
+    else
+    {
+      s.teletext = true;
+      s.codec = "teletext";
+      if (!d.pages.empty())
+        s.lang = d.pages.front().lang.substr(0, 3);
+    }
+    m_streams.push_back(s);
+  }
   std::string sig;
   for (const auto& s : m_streams)
     if (!s.video)
@@ -805,6 +848,18 @@ void Session::OnStart(const w::StartEvent& ev)
         m_durationMs = ev.recordingDurationMs;
     }
     m_firstLogged[1] = false;
+    if (!ev.audioEvent)
+    {
+      // the subtitle / teletext streams of this start (a later start replaces the list)
+      m_dataStreams = ev.dataStreams;
+      if (m_streamsReady)
+      {
+        const std::string before = m_audioSig;
+        Rebuild(nullptr);
+        if (m_audioSig != before)
+          m_changeDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+      }
+    }
   }
   m_cv.notify_all();
 }
@@ -840,6 +895,11 @@ void Session::OnPacket(w::EsPacket&& p)
   std::lock_guard<std::mutex> lk(m_mutex);
   if (!m_accepting || p.epoch < m_openEpoch)
     return;
+  if (p.stream == w::StreamType::Subtitle || p.stream == w::StreamType::Teletext || p.stream == w::StreamType::Ait)
+  {
+    OnData(std::move(p));
+    return;
+  }
   const bool video = p.stream == w::StreamType::Video;
 
   if (!video && !m_streamsReady && m_noVideoStart)
@@ -970,6 +1030,31 @@ void Session::OnPacket(w::EsPacket&& p)
   const size_t n = p.data.size();
   pk.data = std::move(p.data);
   m_lastDts = p.dts;
+  Push(std::move(pk), n);
+}
+
+// a unit of the MP2T track (m_mutex is held): its time is on the stream time of the video and audio
+void Session::OnData(w::EsPacket&& p)
+{
+  if (!m_streamsReady || p.stream == w::StreamType::Ait)
+    return;
+  if (!m_audioOnly && m_videoStartPending)
+    return;
+  const unsigned id = PID_DATA_BASE + static_cast<unsigned>(p.pid);
+  bool known = false;
+  for (const auto& s : m_streams)
+    if (s.id == id && (s.subtitle || s.teletext))
+      known = true;
+  if (!known || m_disabled.count(id))
+    return;
+  Packet pk;
+  pk.kind = Packet::Data;
+  pk.streamId = static_cast<int>(id);
+  pk.dts = TicksToStreamTime(p.dts);
+  pk.ptsValid = p.pts != w::NOPTS;
+  pk.pts = pk.ptsValid ? TicksToStreamTime(p.pts) : 0;
+  const size_t n = p.data.size();
+  pk.data = std::move(p.data);
   Push(std::move(pk), n);
 }
 

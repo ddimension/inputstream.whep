@@ -41,7 +41,10 @@ constexpr int64_t NOPTS = INT64_MIN;
 enum class StreamType
 {
   Video,
-  Audio
+  Audio,
+  Subtitle, ///< DVB subtitles (EsPacket::pid = the broadcast PID), from the MP2T track
+  Teletext, ///< teletext (EN 301 775 data field), from the MP2T track
+  Ait ///< HbbTV AIT section (without CRC_32, like the HTSP HBBTV packet), from the MP2T track
 };
 enum class Codec
 {
@@ -54,6 +57,7 @@ enum class Codec
   Eac3,
   Aac, ///< ADTS framed (also the MP4A-LATM source is converted to ADTS)
   Latm,
+  Mpeg2, ///< MPEG-1/2 video (RFC 2250 section 3, MPV): one picture in elementary stream form per packet
   // generic WHEP (RFC 9725) servers
   Vp8, ///< RFC 7741, frames as the VP8 bitstream
   Vp9, ///< RFC 9628, frames as the VP9 bitstream
@@ -85,6 +89,32 @@ struct EsPacket
   int audioPt = -1;
   uint32_t seg = 0; ///< timeline segment (bumped by every seek / return to live: the dts domain jumps there)
   std::vector<uint8_t> extradata; ///< video keyframes of codecs which need it (AV1: av1C box), else empty
+  int pid = 0; ///< subtitle / teletext / AIT: the PID of the stream in the server's MP2T track (= the broadcast PID)
+};
+
+/// One stream of the server's MP2T track (start event member mp2t.streams): DVB subtitles, teletext, HbbTV AIT
+struct DataStream
+{
+  enum Kind
+  {
+    Subtitle,
+    Teletext,
+    Ait
+  };
+  struct Page
+  {
+    std::string lang; ///< ISO 639-2
+    int type = 0; ///< teletext_type: 1 initial page, 2 subtitle page, 5 subtitle page for the hearing impaired
+    int page = 0; ///< magazine * 100 + page as decimal digits (e.g. 888)
+  };
+  Kind kind = Subtitle;
+  int index = -1; ///< server stream index (es_index)
+  int pid = 0;
+  std::string lang; ///< DVB subtitles: ISO 639-2
+  int subtitlingType = 0; ///< EN 300 468 subtitling_type (0x20..0x25: for the hearing impaired)
+  int compositionId = 0, ancillaryId = 0;
+  std::vector<Page> pages; ///< teletext
+  int applicationType = 0; ///< AIT
 };
 
 struct AudioTrack
@@ -142,6 +172,8 @@ struct StartEvent
   std::string audioLang, audioType, audioPayload, audioConfig;
   std::string audioMid; ///< SDP mid of the m-line the audio is sent on (empty: the server does not say, "audio")
   std::vector<AudioTrack> audioTracks;
+  std::string videoMid; ///< SDP mid of the m-line the video is sent on ("video", "mpv")
+  std::vector<DataStream> dataStreams; ///< subtitles / teletext / AIT of the MP2T track (empty: none)
   bool timeshift = false; ///< the subscription has a timeshift buffer
   bool recording = false; ///< start event of a recording session (WHEP recording endpoint)
   std::string recordingUuid, recordingTitle;
@@ -222,6 +254,12 @@ struct Config
   std::function<std::string()> ticketProvider;
   int ticketMaxAgeS = 120; ///< server ticket lifetime is 300 s by default (min 30 s)
   bool offerH265 = true; ///< offer H265 besides H264 (the server picks by the source codec)
+  /// tvheadend: offer MPEG-1/2 video (RFC 2250 MPV, own m-line "mpv"): MPEG-2 channels are then passed through (B frames
+  /// included, the pictures reach the player as Codec::Mpeg2) instead of being transcoded to H.264
+  bool offerMpeg2 = true;
+  /// tvheadend: offer the MP2T m-line (RFC 2250, "mp2t"): DVB subtitles, teletext and HbbTV AIT arrive as
+  /// StreamType::Subtitle / Teletext / Ait packets (see StartEvent::dataStreams)
+  bool offerMp2t = true;
   /// Play a recording: POST /whep/recording/<id> instead of a channel. The control channel then carries the
   /// timeshift events with a fixed range (start 0, end = duration), pause/resume/seek/speed work as for
   /// timeshift (a seek to the end clamps, there is no live), "eof" ends it.
@@ -284,6 +322,8 @@ struct Stats
 {
   StreamStats video;
   StreamStats audio;
+  StreamStats mpv; ///< the MPV m-line (RTP level; units = pictures)
+  StreamStats mp2t; ///< the MP2T m-line (units = PES packets / sections)
 };
 
 /// Minimal JSON value (control channel).
@@ -430,6 +470,13 @@ private:
   bool TimeshiftReq(const std::string& type, const std::string& fields, Json& reply, std::string& error);
   void OnNalH265(Track& t, size_t nalStart, size_t nalLen);
   void DepacketizeH265(Track& t, RtpPacket& p);
+  void DepacketizeMpv(Track& t, RtpPacket& p, int64_t ext, bool disc, OutBox& out, int64_t now);
+  void FinishMpvUnit(Track& t, OutBox& out, int64_t now);
+  void DepacketizeTs(Track& t, RtpPacket& p, int64_t ext, bool disc, OutBox& out, int64_t now);
+  void EmitData(StreamType st, int pid, std::vector<uint8_t>&& data, int64_t tl, int64_t arrival);
+  bool MapTimeline(int64_t tl, int64_t& ticks, uint32_t& seg);
+  void FlushData(int64_t now);
+  void ParseDataStreams(const Json& j, StartEvent& ev);
   void DepacketizeVp8(Track& t, RtpPacket& p);
   void DepacketizeVp9(Track& t, RtpPacket& p);
   void DepacketizeAv1(Track& t, RtpPacket& p);
@@ -515,6 +562,22 @@ private:
   std::shared_ptr<rtc::PeerConnection> m_pc;
   std::shared_ptr<rtc::DataChannel> m_dc;
   std::unique_ptr<Track> m_video;
+  std::unique_ptr<Track> m_mpv; ///< the "mpv" m-line (MPEG-1/2 video), null if not offered
+  std::unique_ptr<Track> m_mp2t; ///< the "mp2t" m-line (subtitles, teletext, AIT), null if not offered
+  std::atomic<bool> m_videoOnMpv{false}; ///< the video of the current start event is on the MPV m-line
+  struct DataCtx; ///< transport stream demultiplexer of the MP2T track (needs m_mutex)
+  std::unique_ptr<DataCtx> m_data;
+  struct DataOut
+  {
+    StreamType st;
+    int pid;
+    std::vector<uint8_t> data;
+    int64_t tl;
+    int64_t arrival;
+    uint32_t epoch;
+  };
+  std::deque<DataOut> m_dataPending; ///< units waiting for the video to define the stream time of the epoch (m_mutex)
+  std::vector<DataStream> m_dataStreams; ///< of the last start event (m_infoMutex)
   Track* m_audio = nullptr; ///< the track of the first audio m-line (mid "audio"), m_audioTrks[0]
   std::vector<std::shared_ptr<Track>> m_audioTrks; ///< all audio tracks (guarded by m_mutex; never shrinks during a session)
   int m_ptsExtId = 0;

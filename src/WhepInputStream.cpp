@@ -184,6 +184,7 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.allTracks = Prop(pm, "audio_tracks") != "best";
   p.audioLang = Prop(pm, "audio_lang");
   p.profile = Prop(pm, "profile");
+  p.startMs = std::atoll(Prop(pm, "start_ms").c_str());
   {
     const std::string t = Prop(pm, "trickle");
     p.trickle = IsTrue(t) ? 1 : (IsFalse(t) ? 0 : -1);
@@ -251,10 +252,24 @@ bool CWhepInputStream::GetStream(int streamid, kodi::addon::InputstreamInfo& str
   {
     if (static_cast<int>(s.id) != streamid)
       continue;
-    stream.SetStreamType(s.video ? INPUTSTREAM_TYPE_VIDEO : INPUTSTREAM_TYPE_AUDIO);
+    stream.SetStreamType(s.video      ? INPUTSTREAM_TYPE_VIDEO
+                         : s.subtitle ? INPUTSTREAM_TYPE_SUBTITLE
+                         : s.teletext ? INPUTSTREAM_TYPE_TELETEXT
+                                      : INPUTSTREAM_TYPE_AUDIO);
     stream.SetCodecName(s.codec);
     stream.SetPhysicalIndex(s.id);
-    if (s.video)
+    if (s.subtitle || s.teletext)
+    {
+      uint32_t flags = INPUTSTREAM_FLAG_NONE;
+      if (s.hearingImpaired)
+        flags |= INPUTSTREAM_FLAG_HEARING_IMPAIRED;
+      stream.SetFlags(flags);
+      if (!s.extradata.empty())
+        stream.SetExtraData(s.extradata.data(), s.extradata.size());
+      if (!s.lang.empty())
+        stream.SetLanguage(s.lang);
+    }
+    else if (s.video)
     {
       // parameter sets travel in-band in front of every keyframe: Kodi's demuxer client parses them
       if (!s.extradata.empty())

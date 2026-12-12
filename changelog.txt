@@ -1,3 +1,9 @@
+v1.3.0
+- MPEG-2 video passthrough: offered on its own m-line (RFC 2250 payload type 32, DTS timestamps and the pts-offset header extension), handed to Kodi as mpeg2video; switching between H.264 and MPEG-2 on a channel change is seamless
+- MP2T track (RFC 2250 payload type 33): DVB subtitles (dvbsub with composition and ancillary page ids, language, hearing impaired), teletext (Kodi's teletext decoder) and AIT sections of the service are demultiplexed from the transport stream and delivered on the media timeline
+- Recordings: listitem property start_ms starts playback at that position (EPG catch-up of a programme inside a recording)
+- Fix: the Opus format was dropped from the answers of server-initiated renegotiations (profile webrtc-opus without audio, audio line logged as MPA)
+- HTTPS for tvheadend servers through the Kodi VFS (Kodi's CA bundle) when the host application provides an HTTP hook
 v1.2.0
 - One shared WHEP client library (lib/whep-client) for inputstream.whep and pvr.hts (pvr.hts uses this repository as a git submodule)
 - Fix A/V sync with RTCP sender reports of different tracks that disagree by more than 3 s (e.g. cameras): they are distrusted and the tracks are aligned by arrival time

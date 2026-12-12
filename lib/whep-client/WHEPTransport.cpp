@@ -793,10 +793,55 @@ struct WHEPTransport::Track
   int64_t keyWaitSince = 0;
   uint32_t sdpSsrc = 0; ///< a=ssrc of the answer (PLI before the first packet), 0 unknown
   bool firstPli = false;
+  // MPV: sequence header of the picture being assembled (geometry)
+  bool auSeq = false;
   // AV1: the OBU being reassembled over RTP packets
   std::vector<uint8_t> obuFrag;
   bool obuFragActive = false;
   bool auTdWritten = false;
+};
+
+// Transport stream demultiplexer of the MP2T track: PAT / PMT, PES packets of the subtitle and teletext PIDs and the
+// private sections (AIT) of the others. Fed with the 188 byte packets of the RTP payloads (RFC 2250 section 2).
+struct WHEPTransport::DataCtx
+{
+  enum Kind { None, Sub, Tt, Ait };
+  struct Es
+  {
+    Kind kind = None;
+    int cc = -1;
+    std::vector<uint8_t> buf;
+    bool active = false;
+    int64_t rtpTl = 0, arrival = 0;
+  };
+  int pmtPid = -1;
+  int pmtVer = -1;
+  std::map<int, Es> es; ///< PIDs the PMT announced (kind) and their assembly state
+  std::map<int, int> cc; ///< continuity counter per PID (all PIDs)
+  std::vector<uint8_t> pat, pmt; ///< section assembly
+  bool patActive = false, pmtActive = false;
+  void Reset()
+  {
+    pmtPid = -1;
+    pmtVer = -1;
+    es.clear();
+    cc.clear();
+    pat.clear();
+    pmt.clear();
+    patActive = pmtActive = false;
+  }
+  void Gap() ///< packets were lost: partial units are damaged
+  {
+    for (auto& kv : es)
+    {
+      kv.second.buf.clear();
+      kv.second.active = false;
+    }
+    pat.clear();
+    pmt.clear();
+    patActive = pmtActive = false;
+    cc.clear();
+  }
 };
 
 // Outgoing RTCP, sent after m_mutex is released
@@ -823,6 +868,31 @@ void WHEPTransport::InitTracks()
   m_video->clock = 90000;
   m_video->st = &m_stats.video;
   m_video->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+  m_mpv.reset();
+  m_mp2t.reset();
+  m_data.reset(new DataCtx);
+  m_dataPending.clear();
+  m_videoOnMpv = false;
+  if (!m_cfg.generic && m_cfg.offerMpeg2)
+  {
+    m_mpv.reset(new Track);
+    m_mpv->type = StreamType::Video;
+    m_mpv->codec = Codec::Mpeg2;
+    m_mpv->clock = 90000;
+    m_mpv->st = &m_stats.mpv;
+    m_mpv->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+    m_mpv->mid = "mpv";
+  }
+  if (!m_cfg.generic && m_cfg.offerMp2t)
+  {
+    m_mp2t.reset(new Track);
+    m_mp2t->type = StreamType::Subtitle; // the data track
+    m_mp2t->codec = Codec::Unknown;
+    m_mp2t->clock = 90000;
+    m_mp2t->st = &m_stats.mp2t;
+    m_mp2t->waitUs = int64_t(m_cfg.reorderWaitMs) * 1000;
+    m_mp2t->mid = "mp2t";
+  }
   m_audioTrks.clear();
   m_audioTrks.push_back(std::make_shared<Track>());
   m_audio = m_audioTrks[0].get();
@@ -1376,19 +1446,43 @@ bool WHEPTransport::HttpExchange(const std::string& method, const std::string& p
     u.port = m_port;
     u.path = path.empty() ? "/" : path;
   }
-  if (m_cfg.http && m_cfg.generic)
+  // The embedding application's HTTP client (redirects, CA store, proxy are its business): generic servers, and the
+  // https:// signalling of tvheadend (plain http:// keeps the built-in client: Digest, tickets, no VFS round trip)
+  if (m_cfg.http && (m_cfg.generic || u.https))
   {
-    // the embedding application's HTTP client (redirects, CA store, proxy are its business)
     HttpRequest rq;
     rq.method = method;
     rq.url = UrlString(u);
+    if (!m_cfg.generic && !m_cfg.user.empty() && m_cfg.bearer.empty())
+    {
+      // tvheadend: HTTP Digest / Basic credentials in the URL (user:pass@host), the HTTP stack answers the challenge
+      auto enc = [](const std::string& in)
+      {
+        std::string o;
+        for (unsigned char ch : in)
+        {
+          if (isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+            o += static_cast<char>(ch);
+          else
+          {
+            char b[4];
+            snprintf(b, sizeof(b), "%%%02X", ch);
+            o += b;
+          }
+        }
+        return o;
+      };
+      const size_t se = rq.url.find("://");
+      if (se != std::string::npos && rq.url.find('@') == std::string::npos)
+        rq.url.insert(se + 3, enc(m_cfg.user) + ":" + enc(m_cfg.pass) + "@");
+    }
     rq.contentType = contentType;
     rq.body = body;
     rq.timeoutMs = m_cfg.httpTimeoutMs;
     rq.verifyTls = m_cfg.tlsVerify;
     if (!m_cfg.bearer.empty())
       rq.headers.emplace_back("Authorization", "Bearer " + m_cfg.bearer);
-    else if (!m_cfg.user.empty())
+    else if (!m_cfg.user.empty() && m_cfg.generic)
       rq.headers.emplace_back("Authorization", "Basic " + Base64(m_cfg.user + ":" + m_cfg.pass));
     for (const auto& h : m_cfg.headers)
       if (!(Lower(h.first) == "authorization" && !rq.headers.empty()))
@@ -2064,6 +2158,22 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
 
   SetupTrack(*m_video, m_pc->addTrack(video));
   SetupTrack(*m_audio, m_pc->addTrack(audio));
+  if (m_mpv)
+  {
+    // MPEG-1/2 video, RFC 2250 section 3 (static payload type 32) on its own m-line; the PTS - DTS offset (B pictures)
+    // comes in the same header extension as for H.264
+    rtc::Description::Video mpv("mpv", rtc::Description::Direction::RecvOnly);
+    mpv.addVideoCodec(32, "MPV");
+    mpv.addExtMap(rtc::Description::Entry::ExtMap(4, "urn:tvheadend:rtp-hdrext:pts-offset"));
+    SetupTrack(*m_mpv, m_pc->addTrack(mpv));
+  }
+  if (m_mp2t)
+  {
+    // MPEG-2 transport stream, RFC 2250 section 2 (static payload type 33): DVB subtitles, teletext, HbbTV AIT
+    rtc::Description::Video ts("mp2t", rtc::Description::Direction::RecvOnly);
+    ts.addVideoCodec(33, "MP2T");
+    SetupTrack(*m_mp2t, m_pc->addTrack(ts));
+  }
 
   m_pc->setLocalDescription(rtc::Description::Type::Offer);
   int64_t t0 = NowUs();
@@ -2584,6 +2694,7 @@ static const char* CodecLogName(Codec c)
     case Codec::Eac3: return "EAC3";
     case Codec::Aac: return "AAC";
     case Codec::Latm: return "LATM";
+    case Codec::Mpeg2: return "MPV";
     default: return "?";
   }
 }
@@ -3145,8 +3256,8 @@ std::vector<OfferLine> ParseOfferLines(const std::string& sdp)
       if (it == m2.names.end())
         continue;
       Codec c = CodecOfRtpName(it->second);
-      if (c == Codec::Unknown || c == Codec::Opus)
-        continue;
+      if (c == Codec::Unknown || (c == Codec::Opus && !titleMatches(it->second)))
+        continue; // (Opus is taken below, unless the title says the stream is Opus: then it is the format of the track)
       m2.keep.push_back(pt);
       if (m2.nativePt < 0 || (titleMatches(it->second) && !titleMatches(m2.names[m2.nativePt])))
       {
@@ -3154,18 +3265,21 @@ std::vector<OfferLine> ParseOfferLines(const std::string& sdp)
         m2.native = c;
       }
     }
-    if (m2.nativePt < 0)
-      for (int pt : m2.pts)
+    // RFC 3264: the answer lists every offered format the client can decode, Opus included (a server which transcodes
+    // the audio, e.g. profile webrtc-opus, sends only formats of the answer); the passthrough formats stay first
+    for (int pt : m2.pts)
+    {
+      auto it = m2.names.find(pt);
+      if (it == m2.names.end() || CodecOfRtpName(it->second) != Codec::Opus)
+        continue;
+      if (m2.nativePt < 0)
       {
-        auto it = m2.names.find(pt);
-        if (it != m2.names.end() && CodecOfRtpName(it->second) == Codec::Opus)
-        {
-          m2.nativePt = pt;
-          m2.native = Codec::Opus;
-          m2.keep.push_back(pt);
-          break;
-        }
+        m2.nativePt = pt;
+        m2.native = Codec::Opus;
       }
+      if (std::find(m2.keep.begin(), m2.keep.end(), pt) == m2.keep.end())
+        m2.keep.push_back(pt);
+    }
     m2.type = TypeOfTitle(m2.title);
     m2.channels = ChannelsOfTitle(m2.title);
     m2.lang = m2.lang.empty() ? "" : m2.lang;
@@ -3667,7 +3781,10 @@ void WHEPTransport::OnControl(const std::string& text)
       ev.videoCodec = v->Str_("codec");
       ev.videoPassthrough = v->Bool_("passthrough");
       ev.videoTranscoded = v->Bool_("transcoded");
+      ev.videoMid = v->Str_("mid", "video");
     }
+    ParseDataStreams(j, ev);
+    m_videoOnMpv = m_mpv && ev.videoCodec == "MPV";
     if (const Json* a = j.Get("audio"))
       ParseAudioJson(*a, ev);
     if (const Json* tr = j.Get("audio_tracks"))
@@ -3703,6 +3820,7 @@ void WHEPTransport::OnControl(const std::string& text)
       m_subTimeshift = ev.timeshift;
       m_haveTs = false;
       m_tsSpeed = 100;
+      m_dataStreams = ev.dataStreams;
     }
  {
       const Json* a = j.Get("audio");
@@ -3921,11 +4039,29 @@ void WHEPTransport::NewEpoch(uint32_t epoch)
   m_video->loggedFirst = false;
   for (auto& a : m_audioTrks)
     a->loggedFirst = false;
+  if (m_mpv)
+  {
+    m_mpv->au.clear();
+    m_mpv->auActive = false;
+    m_mpv->pending.clear();
+    m_mpv->loggedFirst = false;
+  }
+  if (m_mp2t)
+  {
+    m_mp2t->loggedFirst = false;
+    if (m_data)
+      m_data->Reset();
+    m_dataPending.clear();
+  }
 }
 
 std::vector<WHEPTransport::Track*> WHEPTransport::AllTracks()
 {
   std::vector<Track*> v{m_video.get()};
+  if (m_mpv)
+    v.push_back(m_mpv.get());
+  if (m_mp2t)
+    v.push_back(m_mp2t.get());
   for (auto& a : m_audioTrks)
     v.push_back(a.get());
   return v;
@@ -4053,6 +4189,10 @@ void WHEPTransport::Close()
   {
     if (m_video->track)
       m_video->track->onMessage(nullptr);
+    if (m_mpv && m_mpv->track)
+      m_mpv->track->onMessage(nullptr);
+    if (m_mp2t && m_mp2t->track)
+      m_mp2t->track->onMessage(nullptr);
     for (auto& a : m_audioTrks)
       if (a->track)
         a->track->onMessage(nullptr);
@@ -4074,6 +4214,12 @@ void WHEPTransport::Close()
   }
   m_dc.reset();
   m_video->track.reset();
+  for (Track* x : {m_mpv.get(), m_mp2t.get()})
+    if (x)
+    {
+      x->track.reset();
+      x->rr.reset();
+    }
   for (auto& a : m_audioTrks)
   {
     a->track.reset();
@@ -4403,8 +4549,9 @@ void WHEPTransport::WorkerLoop()
           }
         }
       }
+      FlushData(now);
       Track& v = *m_video;
-      if (m_waitKey && v.keyWaitSince && now - v.keyWaitSince > 300000 && now - v.lastPli >= 500000 && v.started)
+      if (m_waitKey && !m_videoOnMpv && v.keyWaitSince && now - v.keyWaitSince > 300000 && now - v.lastPli >= 500000 && v.started)
       {
         v.lastPli = now;
         v.st->pliSent++;
@@ -4422,7 +4569,7 @@ void WHEPTransport::PushRtp(Track& t, RtpPacket&& p, OutBox& out, int64_t now)
   st.rtpBytes += p.payload.size();
   if (!t.firstArrival)
     t.firstArrival = now;
-  if (t.type == StreamType::Video && !m_video->keyWaitSince)
+  if (&t == m_video.get() && !m_video->keyWaitSince)
     m_video->keyWaitSince = now;
   if (m_cfg.generic && t.type == StreamType::Video && !t.firstPli && m_waitKey)
   {
@@ -4524,7 +4671,7 @@ void WHEPTransport::DrainTrack(Track& t, OutBox& out, int64_t now)
       {
         const int64_t rto = t.rttUs + 20000;
         std::vector<uint32_t>* vp = &out.nackV;
-        if (t.type != StreamType::Video)
+        if (&t != m_video.get())
         {
           for (auto& n : out.nackA)
             if (n.first == &t)
@@ -4577,7 +4724,7 @@ void WHEPTransport::DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, 
       return; // not a payload type of the answer
     SetAudioPt(t, p.pt);
   }
-  if (t.type == StreamType::Video && !m_videoPts.empty())
+  if (&t == m_video.get() && !m_videoPts.empty())
   {
     auto vit = m_videoPts.find(p.pt);
     if (vit == m_videoPts.end())
@@ -4609,6 +4756,16 @@ void WHEPTransport::DeliverRtp(Track& t, RtpPacket&& p, bool disc, OutBox& out, 
     t.lastTs = p.ts;
   }
   ext = t.extTs;
+  if (&t == m_mpv.get())
+  {
+    DepacketizeMpv(t, p, ext, disc, out, now);
+    return;
+  }
+  if (&t == m_mp2t.get())
+  {
+    DepacketizeTs(t, p, ext, disc, out, now);
+    return;
+  }
   if (t.type == StreamType::Video)
   {
     DepacketizeVideo(t, p, ext, disc, out, now);
@@ -5989,6 +6146,584 @@ void WHEPTransport::FinishVideoUnit(Track& t, OutBox& out, int64_t now)
   EmitUnit(t, std::move(e), t.auExt, t.auHasOff, t.auOff, now);
 }
 
+// ---- MPEG-1/2 video (RFC 2250 section 3, payload type MPV) and the MP2T track (RFC 2250 section 2)
+
+namespace
+{
+// MPEG-1/2 sequence header (ISO 13818-2 6.2.2.1) at the start of an access unit: picture size, aspect and frame rate
+bool MpegSeqInfo(const std::vector<uint8_t>& d, int& w, int& h, int& ar, int& fr)
+{
+  const size_t n = std::min<size_t>(d.size(), 512);
+  for (size_t i = 0; i + 8 < n; i++)
+  {
+    if (d[i] != 0 || d[i + 1] != 0 || d[i + 2] != 1)
+      continue;
+    if (d[i + 3] == 0x00)
+      return false; // picture header first: no sequence header in this unit
+    if (d[i + 3] != 0xb3)
+      continue;
+    w = (d[i + 4] << 4) | (d[i + 5] >> 4);
+    h = ((d[i + 5] & 15) << 8) | d[i + 6];
+    ar = d[i + 7] >> 4;
+    fr = d[i + 7] & 15;
+    return w > 0 && h > 0;
+  }
+  return false;
+}
+
+int Gcd(int a, int b)
+{
+  while (b)
+  {
+    int t = a % b;
+    a = b;
+    b = t;
+  }
+  return a ? a : 1;
+}
+
+// the parts of a PES packet (EN 300 743 / EN 301 775 carry their data in PES packets, stream_id private_stream_1)
+bool PesParse(const std::vector<uint8_t>& b, size_t& payload, bool& hasPts, int64_t& pts)
+{
+  if (b.size() < 9 || b[0] || b[1] || b[2] != 1)
+    return false;
+  const size_t hdl = b[8];
+  if (b.size() < 9 + hdl)
+    return false;
+  payload = 9 + hdl;
+  hasPts = (b[7] & 0x80) && hdl >= 5;
+  if (hasPts)
+    pts = (static_cast<int64_t>((b[9] >> 1) & 7) << 30) | (static_cast<int64_t>(b[10]) << 22) |
+          (static_cast<int64_t>(b[11] >> 1) << 15) | (static_cast<int64_t>(b[12]) << 7) | (b[13] >> 1);
+  return true;
+}
+
+// PSI / private section assembly over transport packets; done() gets each complete section (without the pointer field)
+template<class F>
+void FeedSection(std::vector<uint8_t>& buf, bool& active, const uint8_t* pl, size_t n, bool pusi, F done)
+{
+  auto check = [&]()
+  {
+    while (active && buf.size() >= 3)
+    {
+      const size_t len = 3 + (static_cast<size_t>(buf[1] & 15) << 8 | buf[2]);
+      if (buf[0] == 0xff) // stuffing
+      {
+        buf.clear();
+        active = false;
+        return;
+      }
+      if (buf.size() < len)
+        return;
+      done(buf.data(), len);
+      buf.erase(buf.begin(), buf.begin() + static_cast<long>(len));
+      if (buf.empty() || buf[0] == 0xff)
+      {
+        buf.clear();
+        active = false;
+      }
+    }
+  };
+  if (pusi)
+  {
+    if (n < 1 || static_cast<size_t>(pl[0]) + 1 > n)
+    {
+      buf.clear();
+      active = false;
+      return;
+    }
+    const size_t ptr = pl[0];
+    if (active && ptr)
+    {
+      buf.insert(buf.end(), pl + 1, pl + 1 + ptr); // the tail of the section in progress
+      check();
+    }
+    buf.assign(pl + 1 + ptr, pl + n);
+    active = true;
+    check();
+  }
+  else if (active)
+  {
+    buf.insert(buf.end(), pl, pl + n);
+    check();
+  }
+}
+} // namespace
+
+void WHEPTransport::DepacketizeMpv(Track& t, RtpPacket& p, int64_t ext, bool disc, OutBox& out, int64_t now)
+{
+  if (disc)
+  {
+    // a lost packet: the picture is damaged; there is no way to ask for an I picture (every GOP has one)
+    if (t.auActive)
+      t.auCorrupt = true;
+    if (!m_waitKey)
+      m_waitKey = true;
+  }
+  if (t.auActive && p.ts != t.auTs)
+    FinishMpvUnit(t, out, now);
+  const auto& pl = p.payload;
+  if (pl.size() < 4)
+    return;
+  size_t off = 4;
+  if (pl[0] & 0x04) // T: MPEG-2 video-specific header extension (4 bytes)
+    off += 4;
+  if (pl.size() <= off)
+    return;
+  if (!t.auActive)
+  {
+    t.auActive = true;
+    t.au.clear();
+    t.auTs = p.ts;
+    t.auCorrupt = false;
+    t.auKey = false;
+    t.auSeq = false;
+    t.auAnySlice = true;
+    t.auType = '_';
+    t.auHasOff = false;
+    t.auOff = 0;
+    t.auExt = ext;
+    // clean start: nothing of the picture was lost before this packet (it begins with a sequence / GOP / picture header)
+    const bool hdr = pl.size() >= off + 4 && pl[off] == 0 && pl[off + 1] == 0 && pl[off + 2] == 1 &&
+                     (pl[off + 3] == 0xb3 || pl[off + 3] == 0xb8 || pl[off + 3] == 0x00);
+    t.auClean = !disc || hdr;
+    if (!hdr && disc)
+      t.auCorrupt = true;
+    const int pt = pl[2] & 7; // picture_coding_type: 1 I, 2 P, 3 B
+    t.auType = pt == 1 ? 'I' : (pt == 2 ? 'P' : (pt == 3 ? 'B' : '_'));
+    t.auKey = pt == 1;
+  }
+  if (pl[2] & 0x20) // S: sequence header present
+    t.auSeq = true;
+  if (p.hasPtsOff)
+  {
+    t.auHasOff = true;
+    t.auOff = p.ptsOff;
+  }
+  t.auArrival = p.arrival;
+  t.au.insert(t.au.end(), pl.begin() + static_cast<long>(off), pl.end());
+  if (p.marker)
+    FinishMpvUnit(t, out, now);
+}
+
+void WHEPTransport::FinishMpvUnit(Track& t, OutBox&, int64_t now)
+{
+  if (!t.auActive)
+    return;
+  t.auActive = false;
+  StreamStats& st = *t.st;
+  bool drop = t.auCorrupt || t.au.empty();
+  const bool key = t.auKey;
+  int w = 0, h = 0, ar = 0, fr = 0;
+  const bool seq = MpegSeqInfo(t.au, w, h, ar, fr);
+  if (!drop && m_waitKey)
+  {
+    // resume at an I picture with its sequence header (the decoder needs it, the picture size comes from it)
+    if (key && t.auClean && (seq || m_videoInfo.codec == Codec::Mpeg2))
+    {
+      m_waitKey = false;
+      Log(LOG_DBG, "MPEG-2 video resumes at an I picture");
+    }
+    else
+      drop = true;
+  }
+  if (drop)
+  {
+    st.droppedUnits++;
+    if (t.auCorrupt && !m_waitKey)
+      m_waitKey = true;
+    return;
+  }
+  EsPacket e;
+  e.stream = StreamType::Video;
+  e.codec = Codec::Mpeg2;
+  e.keyframe = key;
+  e.frameType = t.auType;
+  e.arrivalUs = t.auArrival;
+  if (seq)
+  {
+    VideoInfo& vi = m_videoInfo;
+    vi.codec = Codec::Mpeg2;
+    vi.width = w;
+    vi.height = h;
+    // aspect_ratio_information: 1 square samples, 2 / 3 / 4 the display aspect 4:3, 16:9, 2.21:1
+    int dn = 0, dd = 0;
+    if (ar == 1)
+      vi.sarNum = vi.sarDen = 1;
+    else if (ar >= 2 && ar <= 4)
+    {
+      dn = ar == 2 ? 4 : (ar == 3 ? 16 : 221);
+      dd = ar == 4 ? 100 : (ar == 2 ? 3 : 9);
+      int sn = dn * h, sd = dd * w, g = Gcd(sn, sd);
+      vi.sarNum = sn / g;
+      vi.sarDen = sd / g;
+    }
+    static const int kRate[9][2] = {{0, 0}, {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {50, 1}, {60000, 1001}, {60, 1}};
+    if (fr >= 1 && fr <= 8)
+    {
+      vi.fpsNum = kRate[fr][0];
+      vi.fpsDen = kRate[fr][1];
+    }
+  }
+  if (key)
+  {
+    st.keyframes++;
+    e.width = m_videoInfo.width;
+    e.height = m_videoInfo.height;
+    e.sarNum = m_videoInfo.sarNum;
+    e.sarDen = m_videoInfo.sarDen;
+    e.fpsNum = m_videoInfo.fpsNum;
+    e.fpsDen = m_videoInfo.fpsDen;
+  }
+  else if (t.auType == 'B')
+    st.bframes++;
+  st.units++;
+  e.data = std::move(t.au);
+  t.au.clear();
+  EmitUnit(t, std::move(e), t.auExt, t.auHasOff, t.auOff, now);
+}
+
+// MP2T track: the RTP payloads are transport stream packets (1..7 per RTP packet); the marker bit tells that the stream
+// restarted (new start event / PMT)
+void WHEPTransport::DepacketizeTs(Track& t, RtpPacket& p, int64_t ext, bool disc, OutBox&, int64_t now)
+{
+  if (!m_data)
+    return;
+  DataCtx& dc = *m_data;
+  if (p.marker)
+    dc.Reset();
+  else if (disc)
+    dc.Gap();
+  if (!AnchorUsable(t))
+    return; // no timeline of the server: the units cannot be placed
+  const auto& pl = p.payload;
+  if (pl.empty() || pl.size() % 188)
+  {
+    t.st->droppedUnits++;
+    return;
+  }
+  const int64_t rtpTl = (static_cast<int64_t>(static_cast<int32_t>(t.firstTs - t.anchorTs0)) + ext) * 90000 / t.anchorClock;
+  std::vector<DataStream> known;
+  {
+    std::lock_guard<std::mutex> lk(m_infoMutex);
+    known = m_dataStreams;
+  }
+  auto emit = [&](DataCtx::Kind k, int pid, std::vector<uint8_t>&& data, bool hasPts, int64_t pts)
+  {
+    int64_t tl = rtpTl;
+    if (hasPts)
+    {
+      // the 33 bit PTS closest to the RTP time of the unit
+      int64_t d = (pts - rtpTl) & ((int64_t(1) << 33) - 1);
+      if (d >= (int64_t(1) << 32))
+        d -= int64_t(1) << 33;
+      tl = rtpTl + d;
+    }
+    t.st->units++;
+    EmitData(k == DataCtx::Sub ? StreamType::Subtitle : (k == DataCtx::Tt ? StreamType::Teletext : StreamType::Ait), pid,
+             std::move(data), tl, p.arrival);
+  };
+  for (size_t o = 0; o + 188 <= pl.size(); o += 188)
+  {
+    const uint8_t* b = &pl[o];
+    if (b[0] != 0x47 || (b[1] & 0x80)) // sync lost / transport error
+    {
+      t.st->droppedUnits++;
+      continue;
+    }
+    const int pid = ((b[1] & 0x1f) << 8) | b[2];
+    const bool pusi = (b[1] & 0x40) != 0;
+    const int afc = (b[3] >> 4) & 3;
+    const int cc = b[3] & 15;
+    if (!(afc & 1))
+      continue; // adaptation field only (the PCR packets)
+    size_t pos = 4;
+    if (afc & 2)
+      pos += 1 + b[4];
+    if (pos >= 188)
+      continue;
+    auto es = dc.es.find(pid);
+    if (pid != 0 && pid != dc.pmtPid && es == dc.es.end())
+      continue;
+    auto cit = dc.cc.find(pid);
+    if (cit != dc.cc.end())
+    {
+      if (cc == cit->second)
+        continue; // duplicate
+      if (cc != ((cit->second + 1) & 15))
+      {
+        // continuity error: what was being assembled on this PID is damaged
+        if (pid == 0)
+          dc.patActive = false, dc.pat.clear();
+        else if (pid == dc.pmtPid)
+          dc.pmtActive = false, dc.pmt.clear();
+        else if (es != dc.es.end())
+          es->second.active = false, es->second.buf.clear();
+        t.st->lost++;
+      }
+    }
+    dc.cc[pid] = cc;
+    const uint8_t* pay = b + pos;
+    const size_t pn = 188 - pos;
+    if (pid == 0)
+    {
+      FeedSection(dc.pat, dc.patActive, pay, pn, pusi,
+                  [&](const uint8_t* s, size_t n)
+                  {
+                    if (s[0] != 0 || n < 12)
+                      return;
+                    for (size_t i = 8; i + 4 + 4 <= n; i += 4)
+                      if ((s[i] << 8 | s[i + 1]) != 0)
+                      {
+                        const int pm = ((s[i + 2] & 0x1f) << 8) | s[i + 3];
+                        if (pm != dc.pmtPid)
+                        {
+                          dc.pmtPid = pm;
+                          dc.pmtVer = -1;
+                        }
+                        break;
+                      }
+                  });
+      continue;
+    }
+    if (pid == dc.pmtPid)
+    {
+      FeedSection(dc.pmt, dc.pmtActive, pay, pn, pusi,
+                  [&](const uint8_t* s, size_t n)
+                  {
+                    if (s[0] != 2 || n < 16)
+                      return;
+                    const int ver = (s[5] >> 1) & 31;
+                    if (ver == dc.pmtVer)
+                      return;
+                    dc.pmtVer = ver;
+                    size_t i = 12 + (((s[10] & 15) << 8) | s[11]);
+                    std::string desc;
+                    while (i + 5 <= n - 4)
+                    {
+                      const int st = s[i], ep = ((s[i + 1] & 0x1f) << 8) | s[i + 2];
+                      const size_t il = ((s[i + 3] & 15) << 8) | s[i + 4];
+                      DataCtx::Kind k = DataCtx::None;
+                      for (size_t d = i + 5; d + 2 <= i + 5 + il && d + 2 <= n - 4; d += 2 + s[d + 1])
+                      {
+                        if (s[d] == 0x59)
+                          k = DataCtx::Sub;
+                        else if (s[d] == 0x56)
+                          k = DataCtx::Tt;
+                        else if (s[d] == 0x6f && k == DataCtx::None)
+                          k = DataCtx::Ait;
+                      }
+                      if (k == DataCtx::None && st == 0x05)
+                        k = DataCtx::Ait;
+                      for (const auto& ds : known) // the start event's list is authoritative
+                        if (ds.pid == ep)
+                          k = ds.kind == DataStream::Subtitle ? DataCtx::Sub
+                              : ds.kind == DataStream::Teletext ? DataCtx::Tt : DataCtx::Ait;
+                      if (k != DataCtx::None)
+                      {
+                        dc.es[ep].kind = k;
+                        desc += " " + std::to_string(ep) + (k == DataCtx::Sub ? "=dvbsub" : (k == DataCtx::Tt ? "=teletext" : "=ait"));
+                      }
+                      i += 5 + il;
+                    }
+                    Log(LOG_DBG, "MP2T PMT version " + std::to_string(ver) + ":" + desc);
+                  });
+      continue;
+    }
+    DataCtx::Es& e = es->second;
+    if (e.kind == DataCtx::Ait)
+    {
+      FeedSection(e.buf, e.active, pay, pn, pusi,
+                  [&](const uint8_t* s, size_t n)
+                  {
+                    if (n < 8)
+                      return;
+                    // the section without its CRC_32, like the HTSP HBBTV packet
+                    emit(DataCtx::Ait, pid, std::vector<uint8_t>(s, s + n - 4), false, 0);
+                  });
+      continue;
+    }
+    // PES packets (DVB subtitles, teletext)
+    auto deliver = [&]() // e.buf holds one whole PES packet
+    {
+      size_t payload = 0;
+      bool hasPts = false;
+      int64_t pts = 0;
+      if (PesParse(e.buf, payload, hasPts, pts) && payload < e.buf.size())
+      {
+        std::vector<uint8_t> data(e.buf.begin() + static_cast<long>(payload), e.buf.end());
+        if (e.kind == DataCtx::Sub)
+        {
+          // EN 300 743: data_identifier 0x20, subtitle_stream_id 0x00, segments, end_of_PES_data_field_marker 0xff;
+          // the decoder gets the segments (as FFmpeg's demuxer delivers them)
+          if (data.size() >= 2 && data[0] == 0x20 && data[1] == 0x00)
+            data.erase(data.begin(), data.begin() + 2);
+          if (!data.empty() && data.back() == 0xff)
+            data.pop_back();
+        }
+        if (!data.empty())
+          emit(e.kind, pid, std::move(data), hasPts, pts);
+      }
+      e.buf.clear();
+      e.active = false;
+    };
+    if (pusi)
+    {
+      if (e.active && !e.buf.empty())
+        deliver(); // an unbounded PES (length 0) ends where the next one starts
+      e.buf.assign(pay, pay + pn);
+      e.active = true;
+    }
+    else if (e.active)
+      e.buf.insert(e.buf.end(), pay, pay + pn);
+    else
+      continue;
+    if (e.active && e.buf.size() >= 6 && (e.buf[4] || e.buf[5]))
+    {
+      const size_t want = 6 + ((static_cast<size_t>(e.buf[4]) << 8) | e.buf[5]);
+      if (e.buf.size() >= want)
+      {
+        e.buf.resize(want);
+        deliver();
+      }
+    }
+  }
+  (void)now;
+}
+
+// a unit of the MP2T track, ready to go to the application once the stream time of its epoch is known
+void WHEPTransport::EmitData(StreamType st, int pid, std::vector<uint8_t>&& data, int64_t tl, int64_t arrival)
+{
+  if (m_dataPending.size() > 512)
+    m_dataPending.pop_front();
+  m_dataPending.push_back(DataOut{st, pid, std::move(data), tl, arrival, m_curEpoch});
+  FlushData(arrival);
+}
+
+// timeline position (90 kHz, 0 = the RTP timestamp ts0 of the start event) -> the emitted stream time of the video and
+// audio units (same mapping as FinalizeUnit). false: not possible yet (the first unit of the epoch has not been emitted)
+bool WHEPTransport::MapTimeline(int64_t tl, int64_t& ticks, uint32_t& segId)
+{
+  std::lock_guard<std::mutex> lk(m_infoMutex);
+  if (m_mapEpoch != m_curEpoch)
+    return false;
+  const TlSeg* sg = nullptr;
+  for (auto it = m_segs.rbegin(); it != m_segs.rend(); ++it)
+  {
+    if (it->epoch != m_curEpoch)
+      continue;
+    sg = &*it;
+    if (it->fromTl - 90000 <= tl)
+      break;
+  }
+  int64_t raw;
+  if (sg)
+  {
+    raw = sg->pts0 + sg->dir * tl * sg->rate / 100;
+    segId = sg->id;
+  }
+  else
+  {
+    raw = tl - m_baseTl;
+    segId = 0;
+  }
+  ticks = raw + m_dtsShift;
+  return true;
+}
+
+void WHEPTransport::FlushData(int64_t)
+{
+  while (!m_dataPending.empty())
+  {
+    DataOut& d = m_dataPending.front();
+    if (d.epoch != m_curEpoch)
+    {
+      m_dataPending.pop_front();
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lk(m_infoMutex);
+      if (m_awaitSeg || d.tl < m_dropBeforeTl)
+      {
+        // before a seek: not for the player (a seek that never gets its timeline event: the video side times out)
+        if (!(m_awaitSeg && m_awaitReplied && NowUs() > m_awaitSegUntilUs))
+        {
+          m_dataPending.pop_front();
+          continue;
+        }
+      }
+    }
+    int64_t ticks = 0;
+    uint32_t seg = 0;
+    if (!MapTimeline(d.tl, ticks, seg))
+      return; // wait for the video / audio of the epoch
+    EsPacket e;
+    e.stream = d.st;
+    e.pid = d.pid;
+    e.data = std::move(d.data);
+    e.dts = e.pts = ticks;
+    e.epoch = d.epoch;
+    e.seg = seg;
+    e.arrivalUs = d.arrival;
+    e.mid = "mp2t";
+    e.keyframe = true;
+    m_dataPending.pop_front();
+    if (m_mp2t && !m_mp2t->loggedFirst)
+    {
+      m_mp2t->loggedFirst = true;
+      Log(LOG_INFO, std::string("first MP2T unit emitted: ") + (e.stream == StreamType::Subtitle ? "subtitle" : (e.stream == StreamType::Teletext ? "teletext" : "AIT")) +
+                        " pid " + std::to_string(e.pid) + " dts " + std::to_string(ticks / 90) + " ms");
+    }
+    if (m_onPacket)
+      m_onPacket(std::move(e));
+  }
+}
+
+// start event member "mp2t": the streams of the transport stream
+void WHEPTransport::ParseDataStreams(const Json& j, StartEvent& ev)
+{
+  const Json* ts = j.Get("mp2t");
+  if (!ts || ts->type != Json::Obj)
+    return;
+  if (const Json* st = ts->Get("streams"))
+    for (const auto& e : st->a)
+    {
+      DataStream d;
+      const std::string c = e.Str_("codec");
+      d.index = static_cast<int>(e.Num_("index", -1));
+      d.pid = static_cast<int>(e.Num_("pid"));
+      if (c == "DVBSUB")
+      {
+        d.kind = DataStream::Subtitle;
+        d.lang = e.Str_("lang");
+        d.subtitlingType = static_cast<int>(e.Num_("subtitling_type"));
+        d.compositionId = static_cast<int>(e.Num_("composition_id"));
+        d.ancillaryId = static_cast<int>(e.Num_("ancillary_id"));
+      }
+      else if (c == "TELETEXT")
+      {
+        d.kind = DataStream::Teletext;
+        if (const Json* pg = e.Get("pages"))
+          for (const auto& x : pg->a)
+          {
+            DataStream::Page pp;
+            pp.lang = x.Str_("lang");
+            pp.type = static_cast<int>(x.Num_("type"));
+            pp.page = static_cast<int>(x.Num_("page"));
+            d.pages.push_back(pp);
+          }
+      }
+      else if (c == "AIT")
+      {
+        d.kind = DataStream::Ait;
+        d.applicationType = static_cast<int>(e.Num_("application_type"));
+      }
+      else
+        continue;
+      ev.dataStreams.push_back(d);
+    }
+}
+
 // ---- timeline
 
 // The server's anchors (timeline 0 <-> RTP timestamp) of the start / audio events give the original
@@ -6020,10 +6755,19 @@ void WHEPTransport::ApplyAnchors(const Json& j, bool isStart)
   const Json* v = j.Get("video");
   if (v && v->type == Json::Obj && num(v, "ts0", ts0))
   {
-    m_video->anchorValid = true;
-    m_video->anchorTs0 = static_cast<uint32_t>(static_cast<int64_t>(ts0));
-    m_video->anchorClock = num(v, "clock", clock) ? static_cast<int>(clock) : 90000;
+    // the video of this epoch is on the "video" (H.264 / H.265) or the "mpv" (MPEG-1/2) m-line
+    Track* vt = (m_mpv && v->Str_("mid", "video") == "mpv") ? m_mpv.get() : m_video.get();
+    vt->anchorValid = true;
+    vt->anchorTs0 = static_cast<uint32_t>(static_cast<int64_t>(ts0));
+    vt->anchorClock = num(v, "clock", clock) ? static_cast<int>(clock) : 90000;
     any = true;
+  }
+  const Json* ts = j.Get("mp2t");
+  if (ts && ts->type == Json::Obj && m_mp2t && num(ts, "ts0", ts0))
+  {
+    m_mp2t->anchorValid = true;
+    m_mp2t->anchorTs0 = static_cast<uint32_t>(static_cast<int64_t>(ts0));
+    m_mp2t->anchorClock = num(ts, "clock", clock) ? static_cast<int>(clock) : 90000;
   }
   const Json* a = j.Get("audio");
   if (a && a->type == Json::Obj && num(a, "ts0", ts0))
@@ -6108,7 +6852,7 @@ bool WHEPTransport::EnsureSync(Track& t, int64_t now)
     int64_t refOff = 0; // the domain of a peer which is already running
     for (Track* o : AllTracks())
     {
-      if (o == &t || !o->haveTs)
+      if (o == &t || !o->haveTs || o == m_mp2t.get())
         continue;
       if (o->haveSync)
       {

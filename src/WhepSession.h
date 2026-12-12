@@ -56,6 +56,7 @@ struct Params
   std::string audioLang; ///< tvheadend: preferred language, ISO 639-2
   std::string profile; ///< tvheadend: stream profile of the POST / tune ("" / "auto": the server chooses)
   std::vector<std::string> prepare; ///< tvheadend: channel numbers the server should keep ready (predicted zaps)
+  long long startMs = 0; ///< recording: start playing at this position (catch-up of an EPG entry that begins inside the recording)
   int openTimeoutMs = 12000;
   int idleCloseS = 30; ///< a live tvheadend session is kept this long after the stream was closed (fast zapping)
 };
@@ -64,7 +65,9 @@ struct StreamInfo
 {
   unsigned id = 0;
   bool video = false;
-  std::string codec; ///< FFmpeg codec name: h264, hevc, vp8, vp9, av1, opus, pcm_mulaw, pcm_alaw, adpcm_g722, mp2, ac3, eac3, aac
+  bool subtitle = false; ///< DVB subtitles (codec dvbsub, extradata composition / ancillary page ids)
+  bool teletext = false; ///< teletext (Kodi's own teletext decoder; no codec)
+  std::string codec; ///< FFmpeg codec name: h264, hevc, mpeg2video, vp8, vp9, av1, opus, pcm_mulaw, pcm_alaw, adpcm_g722, mp2, ac3, eac3, aac, dvbsub
   int width = 0, height = 0;
   float aspect = 0.0f;
   int fpsRate = 0, fpsScale = 0;
@@ -178,6 +181,8 @@ private:
   size_t m_bufBytes = 0;
   std::vector<StreamInfo> m_streams;
   std::vector<w::AudioStream> m_aset;
+  std::vector<w::DataStream> m_dataStreams; ///< subtitles / teletext of the MP2T track (start event)
+  void OnData(w::EsPacket&& p);
   std::map<std::string, unsigned> m_midPid;
   std::set<unsigned> m_disabled; ///< streams Kodi disabled
   std::set<std::string> m_unwanted; ///< audio mids Kodi does not use (declined by the next answer)

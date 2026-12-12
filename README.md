@@ -13,7 +13,7 @@ addon.xml of the video add-on:
 ```xml
 <requires>
   <import addon="xbmc.python" version="3.0.0"/>
-  <import addon="inputstream.whep" version="1.2.0"/>   <!-- optional="true" if it is only a nice-to-have -->
+  <import addon="inputstream.whep" version="1.3.0"/>   <!-- optional="true" if it is only a nice-to-have -->
 </requires>
 ```
 
@@ -57,7 +57,7 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 | `mode` | `auto` (default) / `generic` / `tvheadend` | auto: tvheadend for `/whep/channel/<n>` and `/whep/recording/<id>` URLs, else generic |
 | `user`, `pass` | string | HTTP Basic / Digest credentials (tvheadend; Basic in generic mode) |
 | `encrypt` | `true` (default) / `false` | tvheadend only: NULL-SRTP media if the server allows it. Ignored for generic servers |
-| `ticket`, `audio_tracks`, `audio_lang`, `prepare` | | tvheadend extensions, set by pvr.hts |
+| `ticket`, `audio_tracks`, `audio_lang`, `prepare`, `start_ms` | | tvheadend extensions, set by pvr.hts |
 
 ## What the client does (generic mode)
 
