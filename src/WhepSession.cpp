@@ -277,7 +277,6 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   cfg.user = p.user;
   cfg.pass = p.pass;
   cfg.ticket = p.ticket;
-  cfg.encryptMedia = p.encrypt;
   cfg.renegotiation = true;
   cfg.audioAllTracks = p.allTracks;
   cfg.audioLang = p.audioLang;
@@ -305,7 +304,6 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   {
     cfg.generic = true;
     cfg.url = genericUrl;
-    cfg.encryptMedia = true; // NULL-SRTP is a tvheadend extension
     cfg.renegotiation = false;
   }
   Link* l = link.get();
@@ -372,12 +370,12 @@ void Session::Detach()
 }
 
 // A kept session is reused only by a playback with the same server, user, credentials and transport settings
-// (TLS verification / CA file, media encryption, profile, tracks, ICE servers, ...): otherwise a session built with
+// (TLS verification / CA file, profile, tracks, ICE servers, ...): otherwise a session built with
 // tls_verify=false, an old CA file or another user would be handed to a caller which asked for something else.
 std::string Session::PoolKey(const std::string& base) const
 {
   std::string k = base + "|" + m_p.user + "|" + m_p.bearer + "|" + m_p.pass + "|" + (m_p.tlsVerify ? "v" : "n") + "|" +
-                  m_p.caFile + "|" + (m_p.encrypt ? "e" : "p") + "|" + m_p.audioLang + "|" + m_p.profile + "|" +
+                  m_p.caFile + "|" + m_p.audioLang + "|" + m_p.profile + "|" +
                   (m_p.allTracks ? "all" : "best") + "|" + (m_p.bandwidthAdaptation ? "b" : "-") + "|" +
                   (m_p.lowLatency ? "l" : "-") + "|" + m_p.mode;
   for (const auto& i : m_p.iceServers)

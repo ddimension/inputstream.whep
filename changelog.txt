@@ -1,3 +1,6 @@
+v1.8.2
+- Media is always encrypted; the NULL SRTP option was removed
+
 v1.8.1
 - Pass the H.264/H.265 parameter sets to Kodi as extradata, so Android
   (MediaCodec) opens the video of WHEP recordings and other sources

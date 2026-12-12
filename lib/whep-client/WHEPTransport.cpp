@@ -2093,12 +2093,10 @@ void WHEPTransport::Preflight()
                     (m_serverTrickle ? "supported" : "not announced"));
 }
 
-std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt)
+std::string WHEPTransport::BuildOffer(bool& ok, std::string& error)
 {
   rtc::Configuration config;
   config.disableAutoNegotiation = true;
-  if (!encrypt && !m_cfg.generic)
-    config.srtpProfiles = "SRTP_NULL_SHA1_80"; // integrity protected only (server: webrtc_allow_null_srtp)
   const bool generic = m_cfg.generic;
   bool trickle = false;
   if (generic)
@@ -2357,31 +2355,23 @@ bool WHEPTransport::Open(const std::string& firstChannel, std::string& error)
     error = "already open";
     return false;
   }
-  const bool enc = m_cfg.generic ? true : m_cfg.encryptMedia;
   if (m_cfg.generic && m_cfg.iceServers.empty() && !m_cfg.url.empty())
     Preflight();
-  if (OpenOnce(firstChannel, error, enc))
+  if (OpenOnce(firstChannel, error))
     return true;
   if (m_cfg.generic && m_cfg.iceServers.empty() && m_linkIce.size() > m_iceUsed)
   {
     // the ICE servers came with the 201 (no OPTIONS support): too late for the first PeerConnection, try again with them
     Log(LOG_INFO, "retrying with the ICE servers of the Link headers of the first answer");
     error.clear();
-    return OpenOnce(firstChannel, error, enc);
-  }
-  if (!enc && m_failedEarly)
-  {
-    Log(LOG_WARN, "the server refused unencrypted media (SRTP_NULL_SHA1_80; server option "
-                  "webrtc_allow_null_srtp?), retrying with SRTP encryption");
-    error.clear();
-    return OpenOnce(firstChannel, error, true);
+    return OpenOnce(firstChannel, error);
   }
   return false;
 }
 
-bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error, bool encrypt)
+bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error)
 {
-  // a clean slate (also for the encrypted retry)
+  // a clean slate (also for the retry)
   {
     std::lock_guard<std::mutex> lk(m_workMutex);
     m_stopWorker = false;
@@ -2395,10 +2385,6 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   m_domOff = 0;
   m_gatherDone = false;
   m_failedEarly = false;
-  m_srtpKnown = false;
-  m_srtp.clear();
-  m_serverSrtp.clear();
-  m_encrypted = encrypt;
   m_serverTimeshift = false;
   m_eof = false;
   m_renegAnswered = false;
@@ -2476,7 +2462,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   std::string offer;
   try
   {
-    offer = BuildOffer(ok, error, encrypt);
+    offer = BuildOffer(ok, error);
   }
   catch (const std::exception& e)
   {
@@ -2679,17 +2665,6 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
     }
   }
 
-  try
-  {
-    auto pcs = Pc();
-    auto sp = pcs ? pcs->srtpProfile() : std::nullopt;
-    m_srtp = sp ? *sp : "";
-    m_srtpKnown = true;
-  }
-  catch (...)
-  {
-  }
-
   // hello
   std::vector<std::string> capList = m_cfg.caps;
   if (m_cfg.renegotiation && std::find(capList.begin(), capList.end(), "renegotiation") == capList.end())
@@ -2728,7 +2703,6 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
         m_serverTimeshift = true;
   if (!m_cfg.recordingId.empty())
     m_serverTimeshift = true; // a recording is seekable / pausable by definition
-  m_serverSrtp = reply.Str_("srtp");
   if (wantReneg)
   {
     bool acc = false;
@@ -2739,9 +2713,6 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
     m_renegOn = acc;
     Log(LOG_INFO, std::string("audio renegotiation: ") + (acc ? "accepted by the server" : "not accepted (fast-start audio only)"));
   }
-  Log(LOG_INFO, "media transport: SRTP profile " + (m_srtp.empty() ? std::string("?") : m_srtp) + " (server: " +
-                    (m_serverSrtp.empty() ? std::string("?") : m_serverSrtp) + ")" +
-                    (m_srtp.find("NULL") != std::string::npos ? " - media is NOT encrypted" : ""));
   return true;
 }
 
@@ -3046,16 +3017,6 @@ void WHEPTransport::SendPli(Track& t)
 bool WHEPTransport::OpenGenericRest(const std::string& answer, std::string& error)
 {
   (void)answer;
-  try
-  {
-    auto pcs = Pc();
-    auto sp = pcs ? pcs->srtpProfile() : std::nullopt;
-    m_srtp = sp ? *sp : "";
-    m_srtpKnown = true;
-  }
-  catch (...)
-  {
-  }
   {
     std::lock_guard<std::mutex> lk(m_mutex);
     m_serverAnchors = -1; // the timeline comes from RTCP sender reports (or the arrival time), not from tvheadend anchors
@@ -3087,7 +3048,7 @@ bool WHEPTransport::OpenGenericRest(const std::string& answer, std::string& erro
   if (m_onStart)
     m_onStart(ev);
   Log(LOG_INFO, std::string("generic WHEP media: video ") + (ev.videoCodec.empty() ? "none" : ev.videoCodec) + ", audio " +
-                    (ev.audioCodec.empty() ? "none" : ev.audioCodec) + ", SRTP profile " + (m_srtp.empty() ? "?" : m_srtp) +
+                    (ev.audioCodec.empty() ? "none" : ev.audioCodec) +
                     (m_trickleOn ? ", trickle ICE" : ", complete ICE offer"));
   (void)error;
   return true;
@@ -3754,11 +3715,6 @@ int64_t WHEPTransport::RecordingDurationMs()
 {
   std::lock_guard<std::mutex> lk(m_infoMutex);
   return m_recDurationMs;
-}
-
-std::string WHEPTransport::NegotiatedSrtp()
-{
-  return m_srtp;
 }
 
 std::vector<AudioTrack> WHEPTransport::AudioTracks()

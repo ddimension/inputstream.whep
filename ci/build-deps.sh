@@ -16,7 +16,7 @@ read -r OSSL_SHA256 _ < "$DEPS/openssl/openssl.sha256"
 OSSL_VER=${OSSL_URL##*/openssl-}; OSSL_VER=${OSSL_VER%.tar.gz}
 read -r _ DC_URL DC_TAG < "$DEPS/libdatachannel/libdatachannel.txt"
 DC_COMMIT=af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc   # the commit the tag must resolve to (v0.25.0)
-PATCH=$DEPS/libdatachannel/0001-rtp-extension-srtp-profile.patch   # SRTP profile selection, rtcGetSrtpProfile, RTP extension/marker setters
+PATCH=$DEPS/libdatachannel/0001-rtp-extension-srtp-profile.patch   # RTP extension/marker setters
 SRC=$WORK/src-deps
 OUT=$WORK/deps/$TARGET
 BO=$WORK/build-openssl-$TARGET

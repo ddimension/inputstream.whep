@@ -32,7 +32,7 @@ namespace w = tvheadend::whep;
 struct Link; ///< a kept WHEP session (transport + callback routing), see WhepSession.cpp
 
 /// What the playing addon hands over per playback (listitem properties "inputstream.whep.<name>", see addon.xml and
-/// README.md); nothing is configured in this addon. pvr.hts uses url/ticket/user/pass/encrypt/audio_*/prepare.
+/// README.md); nothing is configured in this addon. pvr.hts uses url/ticket/user/pass/audio_*/prepare.
 struct Params
 {
   /// WHEP endpoint. Generic WHEP (RFC 9725): http://, https://, whep:// (= http://), wheps:// (= https://), optionally
@@ -53,7 +53,6 @@ struct Params
   bool bandwidthAdaptation = true; ///< false: no transport-cc / REMB (opt-out of the server's bandwidth adaptation)
   std::vector<std::string> videoCodecs; ///< generic: offered video codecs in order (default h264 h265 vp8 vp9 av1)
   int trickle = -1; ///< generic: -1 auto, 0 never, 1 always (PATCH trickle-ice-sdpfrag)
-  bool encrypt = true; ///< tvheadend only: false asks for NULL-SRTP (only if the server allows it)
   bool allTracks = true; ///< tvheadend: all audio tracks (false: only the best one)
   std::string audioLang; ///< tvheadend: preferred language, ISO 639-2
   std::string profile; ///< tvheadend: stream profile of the POST / tune ("" / "auto": the server chooses)
