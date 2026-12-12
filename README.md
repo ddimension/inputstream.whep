@@ -88,6 +88,23 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 
 The server picks one video and one audio codec from the offer. What Kodi can actually decode depends on the device.
 
+## Tested servers
+
+| Server | Source | Result |
+|---|---|---|
+| tvheadend (WHEP output) | live TV, timeshift, recordings | full feature set (see below) |
+| MediaMTX (WHEP) | IP camera, H.264 3840x2160 25 fps + Opus stereo | plays on a Fire TV Stick (Kodi 22, armv7) |
+
+Example for a camera behind MediaMTX: put a `.strm` file such as `Camera.strm` on the device
+
+```
+#KODIPROP:inputstream=inputstream.whep
+http://mediamtx-host:8889/cam1/whep
+```
+
+add its folder as a video source in Kodi and open the file. If the server's RTCP sender reports of audio and video
+disagree by more than 3 s (seen with MediaMTX relaying a camera), the add-on aligns the tracks by arrival time instead.
+
 ## tvheadend
 
 Only with tvheadend servers (auto-detected by the URL, or `mode=tvheadend`) the tvheadend extensions are used: the
@@ -98,13 +115,13 @@ properties; the recording path is unchanged.
 ## Limitations
 
 * The WebRTC stack (libdatachannel) routes incoming media by the `a=ssrc` lines of the **answer**; a server whose answer
-  has none cannot be played. WebRTC stacks normally write them for sendonly sections; this is not verified against third-party servers yet.
+  has none cannot be played. WebRTC stacks normally write them for sendonly sections (MediaMTX does).
 * Receive only; no simulcast / SVC layer selection; VP9 with several spatial layers and AV1 with several operating
   points are not combined.
 * The server's `ice-server` Link headers of the 201 are too late for the first PeerConnection: they are only used for a
   second attempt after a failed connection (servers should answer them on OPTIONS).
-* Trickle ICE: local candidates are sent, candidates a server sends later (WHEP has no server-to-client trickle in RFC
-  9725 apart from ICE restart / SSE) are not handled; ICE restart is not implemented.
+* Trickle ICE: local candidates are sent, candidates a server sends later (the WHEP draft has no server-to-client trickle
+  apart from ICE restart / SSE) are not handled; ICE restart is not implemented.
 * `tls_verify=false` uses the HTTP client of Kodi (`verifypeer=false`); `ca_file` uses the built-in OpenSSL client (Kodi has no CA file option for its VFS).
 * Hardware decoding of VP8 / VP9 / AV1 depends on the device; AV1 needs Kodi 22 with a decoder.
 
