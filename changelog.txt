@@ -1,3 +1,9 @@
+v1.4.0
+- Bandwidth feedback for the server (RFC 9725 servers that adapt the bitrate): transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-extensions: RTP header extension, a=rtcp-fb transport-cc, RTCP feedback every 50 ms), REMB (goog-remb) when the server does not negotiate transport-cc
+- Padding-only RTP packets (bandwidth probes, RFC 3550 padding bit) are accepted
+- tvheadend: the server may switch a session between passthrough and a transcoding profile at a fitting bitrate when the bandwidth changes; Kodi sees this as the usual stream change
+- ICE/TURN servers of the server (Link rel=ice-server headers, short-lived TURN credentials) are used for the connection
+
 v1.3.0
 - MPEG-2 video passthrough: offered on its own m-line (RFC 2250 payload type 32, DTS timestamps and the pts-offset header extension), handed to Kodi as mpeg2video; switching between H.264 and MPEG-2 on a channel change is seamless
 - MP2T track (RFC 2250 payload type 33): DVB subtitles (dvbsub with composition and ancillary page ids, language, hearing impaired), teletext (Kodi's teletext decoder) and AIT sections of the service are demultiplexed from the transport stream and delivered on the media timeline

@@ -26,6 +26,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "whep_bwe.h"
+
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
@@ -650,6 +652,8 @@ int SliceType(const uint8_t* nal, size_t n)
 // Receiving RTCP session that remembers the send callback of the track, so that
 // our own RTCP (generic NACK) can be sent as control messages: libdatachannel
 // refuses ordinary binary messages on a recvonly track.
+#define WHEP_TWCC_URI "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+
 class NackSession : public rtc::RtcpReceivingSession
 {
 public:
@@ -2156,6 +2160,15 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     audio.addRtpMap(rtc::Description::Media::RtpMap("9 G722/8000"));
   }
 
+  // transport-wide congestion control: the server numbers its packets and we report their arrival times
+  // (RTCP transport-cc feedback); the sending side learns the bandwidth of the path from that
+  video.addExtMap(rtc::Description::Entry::ExtMap(3, WHEP_TWCC_URI));
+  for (int pt : video.payloadTypes())
+  {
+    auto* rm = video.rtpMap(pt);
+    if (rm && Lower(rm->format) != "rtx")
+      rm->addFeedback("transport-cc");
+  }
   SetupTrack(*m_video, m_pc->addTrack(video));
   SetupTrack(*m_audio, m_pc->addTrack(audio));
   if (m_mpv)
@@ -2465,6 +2478,34 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
     }
   }
   ParseAudioAnswer(resp);
+  // bandwidth feedback the server accepted: the transport-cc header extension of the video section, or goog-remb
+  {
+    m_twccId = 0;
+    m_rembOn = false;
+    size_t vm = resp.find("m=video");
+    size_t ve = vm == std::string::npos ? vm : resp.find("\nm=", vm + 1);
+    std::string vsec = vm == std::string::npos ? std::string() : resp.substr(vm, ve == std::string::npos ? ve : ve - vm);
+    size_t tp = vsec.find(WHEP_TWCC_URI);
+    if (tp != std::string::npos)
+    {
+      size_t ls = vsec.rfind("a=extmap:", tp);
+      if (ls != std::string::npos && vsec.find("transport-cc") != std::string::npos)
+        m_twccId = atoi(vsec.c_str() + ls + 9);
+    }
+    m_rembOn = m_twccId == 0 && vsec.find("goog-remb") != std::string::npos;
+    {
+      std::lock_guard<std::mutex> lk(m_bweMutex);
+      m_twcc.reset();
+      m_twccLastUs = m_rembLastUs = 0;
+      m_rxWinBytes = 0;
+      m_rxWinPackets = 0;
+      m_rxHighExt = m_rxWinBase = -1;
+      m_rembBps = 0;
+    }
+    Log(LOG_INFO, std::string("bandwidth feedback: ") +
+                      (m_twccId ? "transport-wide-cc (extension " + std::to_string(m_twccId) + ")"
+                                : (m_rembOn ? std::string("REMB") : std::string("none"))));
+  }
   try
   {
     m_pc->setRemoteDescription(rtc::Description(resp, rtc::Description::Type::Answer));
@@ -4381,6 +4422,8 @@ void WHEPTransport::OnRtp(Track& t, const uint8_t* d, size_t len)
   }
   else if (ssrc != t.ssrc)
     return;
+  if (&t == m_video.get() && (m_twccId > 0 || m_rembOn))
+    BweOnPacket(d, len, ssrc, p.arrival);
 
   OutBox out;
   {
@@ -4456,6 +4499,111 @@ void WHEPTransport::LogStats(int64_t now)
   m_prevStats = m_stats;
 }
 
+// the extension of an RTP packet of the video track: record its arrival for the transport-cc feedback; without
+// transport-cc count what arrives for the REMB estimate
+void WHEPTransport::BweOnPacket(const uint8_t* d, size_t len, uint32_t ssrc, int64_t arrivalUs)
+{
+  std::lock_guard<std::mutex> lk(m_bweMutex);
+  if (m_twccId > 0)
+  {
+    const uint8_t* v = nullptr;
+    if (whep_rtp_ext(d, len, m_twccId, &v) == 2)
+    {
+      if (!m_twcc)
+      {
+        m_twcc = std::shared_ptr<void>(new whep_twcc_rx_t, [](void* q) { delete static_cast<whep_twcc_rx_t*>(q); });
+        whep_twcc_rx_init(static_cast<whep_twcc_rx_t*>(m_twcc.get()), 0x74766863u, ssrc);
+      }
+      whep_twcc_rx_packet(static_cast<whep_twcc_rx_t*>(m_twcc.get()), static_cast<uint16_t>((v[0] << 8) | v[1]), arrivalUs);
+    }
+    return;
+  }
+  uint16_t seq = static_cast<uint16_t>((d[2] << 8) | d[3]);
+  if (m_rxHighExt < 0)
+    m_rxHighExt = m_rxWinBase = seq;
+  else
+  {
+    int16_t dd = static_cast<int16_t>(seq - static_cast<uint16_t>(m_rxHighExt));
+    if (dd > 0)
+      m_rxHighExt += dd;
+  }
+  m_rxWinBytes += len;
+  m_rxWinPackets++;
+}
+
+// feedback to the server: transport-cc every 50 ms; REMB once a second (rate of what arrived, +15 % while nothing is
+// lost, with loss above 2 % -15 % but not above the rate that arrived, never below the rate of arrival of the last second times 0.85)
+void WHEPTransport::BweTick(int64_t now)
+{
+  if (m_twccId <= 0 && !m_rembOn)
+    return;
+  if (!m_video || !m_video->rr || !m_video->haveSsrc)
+    return;
+  std::vector<uint8_t> pkt;
+  {
+    std::lock_guard<std::mutex> lk(m_bweMutex);
+    if (m_twccId > 0)
+    {
+      if (!m_twcc || now - m_twccLastUs < 50000)
+        return;
+      m_twccLastUs = now;
+      uint8_t buf[1400];
+      size_t n = whep_twcc_rx_feedback(static_cast<whep_twcc_rx_t*>(m_twcc.get()), buf, sizeof(buf));
+      if (!n)
+        return;
+      pkt.assign(buf, buf + n);
+      m_twccFeedbacks++;
+    }
+    else
+    {
+      if (!m_rembLastUs)
+      {
+        m_rembLastUs = now;
+        return;
+      }
+      if (now - m_rembLastUs < 1000000 || m_rxWinPackets < 10)
+        return;
+      double secs = double(now - m_rembLastUs) / 1e6, rate = double(m_rxWinBytes) * 8 / secs;
+      double expected = double(m_rxHighExt - m_rxWinBase), loss = expected > 0 ? 1.0 - double(m_rxWinPackets) / expected : 0;
+      if (loss < 0)
+        loss = 0;
+      if (m_rembBps <= 0)
+        m_rembBps = std::max(rate * 1.5, 1000000.0);
+      else if (loss > 0.02)
+        m_rembBps = std::max(std::min(m_rembBps * 0.85, rate * 0.95), 100000.0);
+      else
+        m_rembBps = std::min(m_rembBps * 1.15, 100e6);
+      double lo = rate * 0.85;
+      if (m_rembBps < lo)
+        m_rembBps = lo;
+      m_rembLastUs = now;
+      m_rxWinBytes = 0;
+      m_rxWinPackets = 0;
+      m_rxWinBase = m_rxHighExt;
+      uint32_t br = static_cast<uint32_t>(m_rembBps), mant = br;
+      int exp = 0;
+      while (mant >= (1u << 18))
+      {
+        mant >>= 1;
+        exp++;
+      }
+      uint32_t media = m_video->ssrc;
+      pkt = {0x8f, 206, 0, 5, 0x74, 0x76, 0x68, 0x63, 0, 0, 0, 0, 'R', 'E', 'M', 'B', 1,
+             static_cast<uint8_t>((exp << 2) | (mant >> 16)), static_cast<uint8_t>(mant >> 8),
+             static_cast<uint8_t>(mant), static_cast<uint8_t>(media >> 24), static_cast<uint8_t>(media >> 16),
+             static_cast<uint8_t>(media >> 8), static_cast<uint8_t>(media)};
+      m_rembSent++;
+    }
+  }
+  try
+  {
+    m_video->rr->SendRaw(pkt);
+  }
+  catch (...)
+  {
+  }
+}
+
 void WHEPTransport::WorkerLoop()
 {
   for (;;)
@@ -4467,6 +4615,7 @@ void WHEPTransport::WorkerLoop()
         break;
     }
     OutBox out;
+    BweTick(NowUs());
     {
       std::lock_guard<std::mutex> lk(m_mutex);
       int64_t now = NowUs();
@@ -7122,3 +7271,6 @@ int WHEPTransport::SelfTest(std::string& out)
 
 } // namespace whep
 } // namespace tvheadend
+
+// transport-wide-cc / REMB helpers (plain C, shared with the server; included so every build target of this file needs no extra source)
+#include "whep_bwe.c"

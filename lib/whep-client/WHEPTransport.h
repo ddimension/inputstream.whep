@@ -581,6 +581,24 @@ private:
   Track* m_audio = nullptr; ///< the track of the first audio m-line (mid "audio"), m_audioTrks[0]
   std::vector<std::shared_ptr<Track>> m_audioTrks; ///< all audio tracks (guarded by m_mutex; never shrinks during a session)
   int m_ptsExtId = 0;
+
+  // bandwidth feedback to the server: transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-
+  // extensions, RTCP PT 205 FMT 15) when the answer carries the header extension, else REMB
+  // (draft-alvestrand-rmcat-remb) when the answer has goog-remb
+  int m_twccId = 0;
+  bool m_rembOn = false;
+  std::mutex m_bweMutex;
+  std::shared_ptr<void> m_twcc; ///< whep_twcc_rx_t
+  int64_t m_twccLastUs = 0;
+  uint64_t m_twccFeedbacks = 0;
+  uint64_t m_rembSent = 0;
+  int64_t m_rembLastUs = 0;
+  uint64_t m_rxWinBytes = 0;
+  uint32_t m_rxWinPackets = 0;
+  int64_t m_rxHighExt = -1, m_rxWinBase = -1;
+  double m_rembBps = 0;
+  void BweOnPacket(const uint8_t* d, size_t len, uint32_t ssrc, int64_t arrivalUs);
+  void BweTick(int64_t now);
   struct AudioFmt
   {
     Codec codec = Codec::Unknown;

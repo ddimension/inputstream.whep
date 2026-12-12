@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <addon
   id="inputstream.whep"
-  version="1.3.0"
+  version="1.4.0"
   name="WHEP InputStream (WebRTC)"
   provider-name="ddimension">
   <requires>@ADDON_DEPENDS@</requires>
@@ -19,7 +19,7 @@
          mode          auto (default) / generic / tvheadend
          user, pass    HTTP Digest / Basic credentials
          ticket, encrypt, audio_tracks, audio_lang, prepare, start_ms   tvheadend extensions (pvr.hts)
-       Importing it: <import addon="inputstream.whep" version="1.3.0"/> (optional="true" works as well). -->
+       Importing it: <import addon="inputstream.whep" version="1.4.0"/> (optional="true" works as well). -->
   <extension
     point="kodi.inputstream"
     listitemprops="token|tls_verify|ice_servers|low_latency|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|profile|prepare|start_ms"
