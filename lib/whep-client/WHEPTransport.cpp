@@ -2160,14 +2160,29 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     audio.addRtpMap(rtc::Description::Media::RtpMap("9 G722/8000"));
   }
 
-  // transport-wide congestion control: the server numbers its packets and we report their arrival times
-  // (RTCP transport-cc feedback); the sending side learns the bandwidth of the path from that
-  video.addExtMap(rtc::Description::Entry::ExtMap(3, WHEP_TWCC_URI));
-  for (int pt : video.payloadTypes())
+  if (m_cfg.bandwidthAdaptation)
   {
-    auto* rm = video.rtpMap(pt);
-    if (rm && Lower(rm->format) != "rtx")
-      rm->addFeedback("transport-cc");
+    // transport-wide congestion control: the server numbers its packets and we report their arrival times
+    // (RTCP transport-cc feedback); the sending side learns the bandwidth of the path from that
+    video.addExtMap(rtc::Description::Entry::ExtMap(3, WHEP_TWCC_URI));
+    for (int pt : video.payloadTypes())
+    {
+      auto* rm = video.rtpMap(pt);
+      if (rm && Lower(rm->format) != "rtx")
+        rm->addFeedback("transport-cc");
+    }
+  }
+  else
+  {
+    // opt-out of bandwidth adaptation: no transport-cc extension / feedback and no REMB offered (NACK / PLI stay)
+    for (int pt : video.payloadTypes())
+      if (auto* rm = video.rtpMap(pt))
+      {
+        rm->removeFeedback("goog-remb");
+        rm->removeFeedback("transport-cc");
+      }
+    video.removeFeedback("goog-remb");
+    video.removeFeedback("transport-cc");
   }
   SetupTrack(*m_video, m_pc->addTrack(video));
   SetupTrack(*m_audio, m_pc->addTrack(audio));
@@ -2178,6 +2193,9 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     rtc::Description::Video mpv("mpv", rtc::Description::Direction::RecvOnly);
     mpv.addVideoCodec(32, "MPV");
     mpv.addExtMap(rtc::Description::Entry::ExtMap(4, "urn:tvheadend:rtp-hdrext:pts-offset"));
+    if (!m_cfg.bandwidthAdaptation)
+      if (auto* rm = mpv.rtpMap(32))
+        rm->removeFeedback("goog-remb");
     SetupTrack(*m_mpv, m_pc->addTrack(mpv));
   }
   if (m_mp2t)
@@ -2185,6 +2203,9 @@ std::string WHEPTransport::BuildOffer(bool& ok, std::string& error, bool encrypt
     // MPEG-2 transport stream, RFC 2250 section 2 (static payload type 33): DVB subtitles, teletext, HbbTV AIT
     rtc::Description::Video ts("mp2t", rtc::Description::Direction::RecvOnly);
     ts.addVideoCodec(33, "MP2T");
+    if (!m_cfg.bandwidthAdaptation)
+      if (auto* rm = ts.rtpMap(33))
+        rm->removeFeedback("goog-remb");
     SetupTrack(*m_mp2t, m_pc->addTrack(ts));
   }
 
@@ -2492,7 +2513,9 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
       if (ls != std::string::npos && vsec.find("transport-cc") != std::string::npos)
         m_twccId = atoi(vsec.c_str() + ls + 9);
     }
-    m_rembOn = m_twccId == 0 && vsec.find("goog-remb") != std::string::npos;
+    if (!m_cfg.bandwidthAdaptation)
+      m_twccId = 0;
+    m_rembOn = m_cfg.bandwidthAdaptation && m_twccId == 0 && vsec.find("goog-remb") != std::string::npos;
     {
       std::lock_guard<std::mutex> lk(m_bweMutex);
       m_twcc.reset();
@@ -3481,6 +3504,22 @@ void WHEPTransport::HandleOffer(const std::string& sdp)
   auto describe = [&](const std::string& mid) -> rtc::Description::Media
   {
     rtc::Description::Media d = recip.at(mid);
+    if (!m_cfg.bandwidthAdaptation)
+    {
+      // opt-out: the answer carries neither the transport-cc extension nor transport-cc / REMB feedback
+      for (int id = 1; id <= 14; id++)
+        if (const auto* em = d.extMap(id))
+          if (em->uri == WHEP_TWCC_URI)
+            d.removeExtMap(id);
+      for (int p : d.payloadTypes())
+        if (auto* rm = d.rtpMap(p))
+        {
+          rm->removeFeedback("transport-cc");
+          rm->removeFeedback("goog-remb");
+        }
+      d.removeFeedback("transport-cc");
+      d.removeFeedback("goog-remb");
+    }
     auto it = accepted.find(mid);
     if (it != accepted.end())
     {

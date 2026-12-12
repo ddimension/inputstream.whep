@@ -240,6 +240,7 @@ static w::Config LinkConfig(const Params& p, const std::shared_ptr<Link>& link, 
   cfg.videoCodecs = p.videoCodecs;
   cfg.trickle = p.trickle;
   cfg.lowLatency = p.lowLatency;
+  cfg.bandwidthAdaptation = p.bandwidthAdaptation;
   cfg.profile = p.profile;
   cfg.headers = headers;
   if (p.lowLatency)

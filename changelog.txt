@@ -1,3 +1,6 @@
+v1.5.0
+- New listitem property bandwidth_adaptation (default true): false opts out of the server's bandwidth adaptation (no transport-cc extension / feedback and no goog-remb in offers and answers, no TWCC / REMB feedback sent; NACK and PLI stay)
+
 v1.4.0
 - Bandwidth feedback for the server (RFC 9725 servers that adapt the bitrate): transport-wide congestion control (draft-holmer-rmcat-transport-wide-cc-extensions: RTP header extension, a=rtcp-fb transport-cc, RTCP feedback every 50 ms), REMB (goog-remb) when the server does not negotiate transport-cc
 - Padding-only RTP packets (bandwidth probes, RFC 3550 padding bit) are accepted

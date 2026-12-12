@@ -49,6 +49,7 @@ struct Params
   bool tlsVerify = true; ///< verify the certificate of https:// servers against the system CA store
   std::vector<std::string> iceServers; ///< overrides the ICE servers of the server's Link headers
   bool lowLatency = false;
+  bool bandwidthAdaptation = true; ///< false: no transport-cc / REMB (opt-out of the server's bandwidth adaptation)
   std::vector<std::string> videoCodecs; ///< generic: offered video codecs in order (default h264 h265 vp8 vp9 av1)
   int trickle = -1; ///< generic: -1 auto, 0 never, 1 always (PATCH trickle-ice-sdpfrag)
   bool encrypt = true; ///< tvheadend only: false asks for NULL-SRTP (only if the server allows it)

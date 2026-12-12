@@ -52,6 +52,7 @@ HTTP headers in Kodi's URL syntax work too: `https://host/whep|Authorization=Bea
 | `tls_verify` | `true` (default) / `false` | certificate check of https:// servers. `false` for self-signed LAN servers |
 | `ice_servers` | `stun:host:port turn:user:pass@host:port?transport=udp ...` (space separated) | replaces the ICE servers the server announces (`Link: <...>; rel="ice-server"`, RFC 9725 4.6) |
 | `low_latency` | `true` / `false` (default) | small jitter buffer, short waits for ICE gathering and for the first RTCP sender report |
+| `bandwidth_adaptation` | `true` (default) / `false` | `false` opts out of the server's bandwidth adaptation: no transport-wide-cc header extension / `rtcp-fb transport-cc` / `goog-remb` in the offer and answers, no TWCC or REMB feedback is sent (NACK / PLI stay). The tvheadend server then never lowers the bitrate for a slow link |
 | `video_codecs` | e.g. `h264 vp9` | offered video codecs in order of preference (default `h264 h265 vp8 vp9 av1`) |
 | `trickle` | `auto` (default) / `true` / `false` | trickle ICE (PATCH `application/trickle-ice-sdpfrag`); auto: only if the server announces `Accept-Patch` |
 | `mode` | `auto` (default) / `generic` / `tvheadend` | auto: tvheadend for `/whep/channel/<n>` and `/whep/recording/<id>` URLs, else generic |

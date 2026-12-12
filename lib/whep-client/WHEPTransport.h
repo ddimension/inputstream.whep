@@ -244,6 +244,9 @@ struct Config
   std::vector<std::string> videoCodecs; ///< generic: offer order / selection of h264 h265 vp8 vp9 av1 (empty: all)
   int srWaitMs = 1500; ///< wait for the first RTCP sender report (A/V sync) before falling back to the arrival time
   int trickle = -1; ///< generic: -1 auto (PATCH trickle-ice-sdpfrag if the server announces it), 0 never, 1 always
+  /// false: opt out of the server's bandwidth adaptation (standards-based: no transport-cc header extension /
+  /// rtcp-fb in the offer and the answers, no transport-cc or REMB feedback sent; NACK / PLI stay)
+  bool bandwidthAdaptation = true;
   bool lowLatency = false; ///< smaller reorder buffer, shorter waits for ICE gathering and RTCP sender reports
   std::string user;
   std::string pass;

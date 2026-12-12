@@ -64,6 +64,7 @@ int main(int argc, char** argv)
     else if (a == "--expect-video") expectVideo = nx();
     else if (a == "--expect-audio-codec") expectAudioCodec = nx();
     else if (a == "--no-encrypt") p.encrypt = false;
+    else if (a == "--no-bwa") p.bandwidthAdaptation = false;
     else if (a == "--best") p.allTracks = false;
     else if (a == "--lang") p.audioLang = nx();
     else if (a == "--secs") secs = atoi(nx().c_str());

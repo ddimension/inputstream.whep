@@ -180,6 +180,7 @@ bool CWhepInputStream::Open(const kodi::addon::InputstreamProperty& props)
   p.bearer = Prop(pm, "token");
   p.tlsVerify = !IsFalse(Prop(pm, "tls_verify"));
   p.lowLatency = IsTrue(Prop(pm, "low_latency"));
+  p.bandwidthAdaptation = !IsFalse(Prop(pm, "bandwidth_adaptation"));
   p.encrypt = !IsFalse(Prop(pm, "encrypt"));
   p.allTracks = Prop(pm, "audio_tracks") != "best";
   p.audioLang = Prop(pm, "audio_lang");

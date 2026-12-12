@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <addon
   id="inputstream.whep"
-  version="1.4.0"
+  version="1.5.0"
   name="WHEP InputStream (WebRTC)"
   provider-name="ddimension">
   <requires>@ADDON_DEPENDS@</requires>
@@ -14,15 +14,16 @@
          tls_verify    false: do not verify the certificate of https:// servers (self-signed LAN servers)
          ice_servers   space separated stun:/turn: URIs, overrides the server's Link rel="ice-server" headers
          low_latency   true: small jitter buffer / short waits
+         bandwidth_adaptation  false: no transport-cc / REMB feedback (no server-side bandwidth adaptation), default true
          video_codecs  offered video codecs in order, default "h264 h265 vp8 vp9 av1"
          trickle       auto (default) / true / false: trickle ICE (PATCH) if the server supports it
          mode          auto (default) / generic / tvheadend
          user, pass    HTTP Digest / Basic credentials
          ticket, encrypt, audio_tracks, audio_lang, prepare, start_ms   tvheadend extensions (pvr.hts)
-       Importing it: <import addon="inputstream.whep" version="1.4.0"/> (optional="true" works as well). -->
+       Importing it: <import addon="inputstream.whep" version="1.5.0"/> (optional="true" works as well). -->
   <extension
     point="kodi.inputstream"
-    listitemprops="token|tls_verify|ice_servers|low_latency|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|profile|prepare|start_ms"
+    listitemprops="token|tls_verify|ice_servers|low_latency|bandwidth_adaptation|video_codecs|trickle|mode|user|pass|ticket|encrypt|audio_tracks|audio_lang|profile|prepare|start_ms"
     protocols="whep|wheps"
     library_@PLATFORM@="@LIBRARY_FILENAME@"/>
   <extension point="xbmc.addon.metadata">
