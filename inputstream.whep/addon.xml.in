@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <addon
   id="inputstream.whep"
-  version="1.9.0"
+  version="1.9.1"
   name="WHEP InputStream (WebRTC)"
   provider-name="ddimension">
   <requires>@ADDON_DEPENDS@</requires>
@@ -16,17 +16,18 @@
          ice_servers   space separated stun:/turn: URIs, overrides the server's Link rel="ice-server" headers
          low_latency   true: small jitter buffer / short waits
          bandwidth_adaptation  false: no transport-cc / REMB feedback (no server-side bandwidth adaptation), default true
+         offer_h265    false: leave H.265 out of the offer (the server transcodes HEVC channels to H.264), default true
          video_codecs  offered video codecs in order, default "h264 h265 vp8 vp9 av1"
          trickle       auto (default) / true / false: trickle ICE (PATCH) if the server supports it
          mode          auto (default) / generic / tvheadend
          user, pass    HTTP Digest / Basic credentials
          audio_passthrough  true: the item also has realtimeaudiopassthrough=true (Kodi 23): AC-3 / E-AC-3 frames are
                        dropped / repeated to hold the clock drift while Kodi passes the audio through
-         ticket, audio_tracks, audio_lang, prepare, start_ms   tvheadend extensions (pvr.hts)
+         ticket, audio_tracks, audio_lang, profile, prepare, start_ms   tvheadend extensions (pvr.hts)
        Importing it: <import addon="inputstream.whep" version="1.7.0"/> (optional="true" works as well). -->
   <extension
     point="kodi.inputstream"
-    listitemprops="token|tls_verify|ca_file|ice_servers|low_latency|bandwidth_adaptation|video_codecs|trickle|mode|user|pass|audio_passthrough|ticket|audio_tracks|audio_lang|profile|prepare|start_ms"
+    listitemprops="token|tls_verify|ca_file|ice_servers|low_latency|bandwidth_adaptation|offer_h265|video_codecs|trickle|mode|user|pass|audio_passthrough|ticket|audio_tracks|audio_lang|profile|prepare|start_ms"
     protocols="whep|wheps"
     library_@PLATFORM@="@LIBRARY_FILENAME@"/>
   <extension point="xbmc.addon.metadata">

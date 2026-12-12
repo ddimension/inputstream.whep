@@ -1,3 +1,6 @@
+v1.9.1
+- offer_h265 was missing from listitemprops: Kodi dropped it, so pvr.hts' "offer H.265" setting had no effect
+
 v1.9.0
 - Realtime audio passthrough (Kodi 23): with the listitem property audio_passthrough=true (set by pvr.hts together
   with Kodi's realtimeaudiopassthrough=true) AC-3 / E-AC-3 are passed through, and the clock drift between server and
