@@ -121,3 +121,21 @@ absolute or relative Location, ETag, Link ice-server, SR, PLI logging); `--obu f
 libdatachannel's packetizer. `whep-is-probe` runs the playback engine like Kodi's VideoPlayer would. The probe and test
 server use the built-in HTTP client (sockets + OpenSSL, `SSL_CERT_FILE` for the CA bundle); in Kodi the add-on uses
 Kodi's VFS (libcurl) for the signalling.
+
+## Building
+
+Kodi's addon build system (branch `Q`, builds against Kodi master): OpenSSL and libdatachannel (with libjuice, libsrtp,
+usrsctp) are built statically from `depends/common` (`openssl`, `libdatachannel` + `0001-rtp-extension-srtp-profile.patch`),
+no system packages are needed besides a compiler, cmake, perl, patch and git:
+
+```
+cmake -DADDONS_TO_BUILD=inputstream.whep -DADDON_SRC_PREFIX=<parent of this checkout> \
+      -DADDONS_DEFINITION_DIR=<dir with inputstream.whep/inputstream.whep.txt and platforms.txt> \
+      -DCMAKE_INSTALL_PREFIX=<out> -DPACKAGE_ZIP=1 <kodi>/cmake/addons && make
+```
+
+The project's own CI (`.github/workflows/ci.yml`, `ci/`) builds the same dependencies with `ci/build-deps.sh` (reading
+versions, hashes and the patch from `depends/common`, one source of truth) for Android armeabi-v7a (Kodi 22 releases)
+and passes them through `WHEP_DEPS_PREFIX`; `.github/workflows/build.yml` is Kodi's standard addon build check.
+
+License: GPL-2.0-or-later (LICENSE.md).

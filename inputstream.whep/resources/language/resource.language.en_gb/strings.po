@@ -1,0 +1,20 @@
+# Kodi Media Center language file
+# Addon Name: WHEP InputStream (WebRTC)
+# Addon id: inputstream.whep
+# Addon Provider: ddimension
+msgid ""
+msgstr ""
+"Project-Id-Version: inputstream.whep\n"
+"Report-Msgid-Bugs-To: https://github.com/ddimension/inputstream.whep\n"
+"POT-Creation-Date: 2026-12-12 08:00+0100\n"
+"PO-Revision-Date: 2026-12-12 08:00+0100\n"
+"Last-Translator: Kodi Translation Team\n"
+"Language-Team: English (UK) (https://kodi.weblate.cloud/languages/en_gb/)\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Language: en_GB\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+# The add-on has no settings and no localised strings yet; the add-on
+# summary and description are in addon.xml.in.
