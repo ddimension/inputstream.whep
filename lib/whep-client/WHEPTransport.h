@@ -315,6 +315,8 @@ public:
   void SetDescrambleCallback(DescrambleCb cb) { m_onDescramble = std::move(cb); }
   void SetLogCallback(LogCb cb) { m_log = std::move(cb); }
   void SetAudioSetCallback(AudioSetCb cb) { m_onAudioSet = std::move(cb); }
+  /// Feed a control channel message as if the server had sent it (host tests of the event parsing)
+  void InjectControlMessage(const std::string& json) { OnControl(json); }
   /// The current audio track set (see AudioSetCb)
   std::vector<AudioStream> AudioStreams();
   /// true if the server accepted the "renegotiation" capability

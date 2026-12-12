@@ -23,3 +23,11 @@ target_compile_options(whep-test-server PRIVATE -Wall -Wextra -Wno-unused-parame
 target_link_libraries(whep-test-server PRIVATE
   ${DEPS}/lib/libdatachannel.a ${DEPS}/lib/libjuice.a ${DEPS}/lib/libsrtp2.a ${DEPS}/lib/libusrsctp.a
   ${DEPS}/lib/libssl.a ${DEPS}/lib/libcrypto.a Threads::Threads ${CMAKE_DL_LIBS})
+
+# unit test of the control channel event parsing (signal / descramble), no network
+add_executable(whep-ctl-test whep-ctl-test.cpp ${COMMON}/WHEPTransport.cpp)
+target_include_directories(whep-ctl-test PRIVATE ${DEPS}/include ${COMMON})
+target_compile_options(whep-ctl-test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(whep-ctl-test PRIVATE
+  ${DEPS}/lib/libdatachannel.a ${DEPS}/lib/libjuice.a ${DEPS}/lib/libsrtp2.a ${DEPS}/lib/libusrsctp.a
+  ${DEPS}/lib/libssl.a ${DEPS}/lib/libcrypto.a Threads::Threads ${CMAKE_DL_LIBS})
