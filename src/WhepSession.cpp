@@ -20,6 +20,19 @@ constexpr unsigned PID_VIDEO = 1000;
 constexpr unsigned PID_AUDIO_BASE = 1100; // m-line "audio" = 1100, "tvh-aN" = 1100 + N
 constexpr unsigned PID_DATA_BASE = 2000; // subtitle / teletext streams of the MP2T track: 2000 + the PID of the transport stream
 constexpr size_t MAX_BUFFER_BYTES = 24 * 1024 * 1024;
+constexpr int RECONNECT_WINDOW_S = 60; // a lost connection is retried this long (network drop, server restart / update)
+
+// an answer which a retry does not change: not authorized (ticket gone), forbidden, the recording / channel is gone
+bool NonRetryable(const std::string& err)
+{
+  for (const char* c : {"HTTP 401", "HTTP 403", "HTTP 404"})
+  {
+    const size_t p = err.find(c);
+    if (p != std::string::npos && (p + 8 == err.size() || !std::isdigit(static_cast<unsigned char>(err[p + 8]))))
+      return true;
+  }
+  return false;
+}
 
 inline double TicksToStreamTime(int64_t t90k)
 {
@@ -1204,7 +1217,20 @@ ReadResult Session::Read(Packet& out)
     Session* self = this;
     (void)self;
     m_reconnected = true;
-    const bool opened = Open(err);
+    // the server may be restarting (an update takes some seconds): retry for a while, with growing pauses
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(RECONNECT_WINDOW_S);
+    bool opened = false;
+    for (int attempt = 0;; attempt++)
+    {
+      err.clear();
+      opened = Open(err); // Close()s the failed link first
+      if (opened || m_aborted || NonRetryable(err) || std::chrono::steady_clock::now() >= giveUp)
+        break;
+      Log(2, "whep: reconnect attempt " + std::to_string(attempt + 1) + " failed: " + err + ", retrying");
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(500 << std::min(attempt, 3), 4000));
+      while (!m_aborted && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     if (m_aborted)
     {
       m_reconnected = false;

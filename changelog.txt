@@ -1,3 +1,7 @@
+v1.8.5
+- Lost connection (long pause, network drop): the reconnect is retried for 60 s with growing pauses; it stops at
+  once on HTTP 401/403/404 and on Kodi's abort. tvheadend keeps the WHEP ticket valid while its session lives.
+
 v1.8.4
 - SessionOffersCodec() no longer takes the transport mutex (deadlock with the packet callback in a wait predicate)
 - Audio payload types with an invalid clock rate (<= 0 or > 1 MHz) are ignored (division by zero)
