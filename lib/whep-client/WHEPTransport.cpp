@@ -15,6 +15,20 @@
 #include <set>
 #include <tuple>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <BaseTsd.h>
+#include <filesystem>
+#include <mutex>
+typedef SSIZE_T ssize_t;
+#else
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -25,6 +39,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include "whep_bwe.h"
 
@@ -39,6 +54,42 @@ namespace tvheadend
 {
 namespace whep
 {
+// ---------------------------------------------------------------- socket portability (POSIX / Winsock)
+#ifdef _WIN32
+typedef SOCKET sock_t;
+static const sock_t kNoSock = INVALID_SOCKET;
+static void SockInit()
+{
+  static std::once_flag once;
+  std::call_once(once,
+                 []()
+                 {
+                   WSADATA d;
+                   WSAStartup(MAKEWORD(2, 2), &d);
+                 });
+}
+static int SockPoll(struct pollfd* pf, int timeoutMs) { return WSAPoll(pf, 1, timeoutMs); }
+static void SockClose(sock_t fd) { closesocket(fd); }
+static void SockNonBlock(sock_t fd)
+{
+  u_long on = 1;
+  ioctlsocket(fd, FIONBIO, &on);
+}
+static bool SockWouldBlock() { return WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINTR; }
+static bool SockInProgress() { return WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS; }
+static const int kSendFlags = 0;
+#else
+typedef int sock_t;
+static const sock_t kNoSock = -1;
+static void SockInit() {}
+static int SockPoll(struct pollfd* pf, int timeoutMs) { return poll(pf, 1, timeoutMs); }
+static void SockClose(sock_t fd) { close(fd); }
+static void SockNonBlock(sock_t fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
+static bool SockWouldBlock() { return errno == EAGAIN || errno == EINTR; }
+static bool SockInProgress() { return errno == EINPROGRESS; }
+static const int kSendFlags = MSG_NOSIGNAL;
+#endif
+
 static const int64_t kSrPlausibleUs = 3000000; // max disagreement of the SR clocks of two tracks (see EnsureSync)
 
 namespace
@@ -1132,10 +1183,19 @@ size_t LoadCaFile(X509_STORE* st, const std::string& f)
 
 size_t LoadCaDir(X509_STORE* st, const std::string& dir)
 {
+  size_t n = 0;
+#ifdef _WIN32
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(std::filesystem::u8path(dir), ec), end; !ec && it != end; it.increment(ec))
+  {
+    if (it->path().filename().string().compare(0, 1, ".") == 0 || !it->is_regular_file(ec))
+      continue;
+    n += LoadCaFile(st, it->path().u8string());
+  }
+#else
   DIR* d = opendir(dir.c_str());
   if (!d)
     return 0;
-  size_t n = 0;
   while (struct dirent* e = readdir(d))
   {
     if (e->d_name[0] == '.')
@@ -1147,6 +1207,7 @@ size_t LoadCaDir(X509_STORE* st, const std::string& dir)
     n += LoadCaFile(st, f);
   }
   closedir(d);
+#endif
   return n;
 }
 
@@ -1230,14 +1291,14 @@ SSL_CTX* TlsContext(bool verify, const std::string& caFile, std::string* caInfo)
 static int PollCancel(struct pollfd* pf, int timeoutMs, const std::function<bool()>& cancel)
 {
   if (!cancel)
-    return poll(pf, 1, timeoutMs);
+    return SockPoll(pf, timeoutMs);
   int left = timeoutMs;
   for (;;)
   {
     if (cancel())
       return 0;
     const int slice = left < 50 ? left : 50;
-    const int r = poll(pf, 1, slice);
+    const int r = SockPoll(pf, slice);
     if (r != 0)
       return r;
     left -= slice;
@@ -1270,7 +1331,7 @@ static bool WaitSliced(std::condition_variable& cv, std::unique_lock<std::mutex>
 struct Conn
 {
   const std::function<bool()>* cancel = nullptr;
-  int fd = -1;
+  sock_t fd = kNoSock;
   SSL* ssl = nullptr;
   int timeoutMs = 5000;
   ~Conn()
@@ -1280,13 +1341,13 @@ struct Conn
       SSL_set_quiet_shutdown(ssl, 1);
       SSL_free(ssl);
     }
-    if (fd >= 0)
-      close(fd);
+    if (fd != kNoSock)
+      SockClose(fd);
   }
   bool Wait(short ev)
   {
     struct pollfd pf = {fd, ev, 0};
-    return (cancel ? PollCancel(&pf, timeoutMs, *cancel) : poll(&pf, 1, timeoutMs)) == 1;
+    return (cancel ? PollCancel(&pf, timeoutMs, *cancel) : SockPoll(&pf, timeoutMs)) == 1;
   }
   bool WriteAll(const std::string& s)
   {
@@ -1308,8 +1369,8 @@ struct Conn
       }
       if (!Wait(POLLOUT))
         return false;
-      ssize_t n = send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
-      if (n < 0 && errno != EAGAIN && errno != EINTR)
+      ssize_t n = send(fd, s.data() + off, static_cast<int>(s.size() - off), kSendFlags);
+      if (n < 0 && !SockWouldBlock())
         return false;
       if (n > 0)
         off += static_cast<size_t>(n);
@@ -1347,8 +1408,8 @@ struct Conn
       }
       if (!Wait(POLLIN))
         return -1;
-      ssize_t r = recv(fd, b, n, 0);
-      if (r < 0 && (errno == EAGAIN || errno == EINTR))
+      ssize_t r = recv(fd, b, static_cast<int>(n), 0);
+      if (r < 0 && SockWouldBlock())
         continue;
       return r;
     }
@@ -1358,6 +1419,7 @@ struct Conn
 bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std::string& caFile, std::string& error,
               const std::function<bool()>* cancel = nullptr)
 {
+  SockInit();
   c.timeoutMs = timeoutMs;
   c.cancel = cancel;
   struct addrinfo hints = {}, *res = nullptr;
@@ -1371,19 +1433,19 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std:
   }
   for (struct addrinfo* ai = res; ai; ai = ai->ai_next)
   {
-    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0)
+    sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd == kNoSock)
       continue;
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
-    int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
-    if (r != 0 && errno == EINPROGRESS)
+    SockNonBlock(fd);
+    int r = connect(fd, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
+    if (r != 0 && SockInProgress())
     {
       struct pollfd pf = {fd, POLLOUT, 0};
-      if ((cancel ? PollCancel(&pf, timeoutMs, *cancel) : poll(&pf, 1, timeoutMs)) == 1)
+      if ((cancel ? PollCancel(&pf, timeoutMs, *cancel) : SockPoll(&pf, timeoutMs)) == 1)
       {
         int err = 0;
         socklen_t el = sizeof(err);
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &el);
         r = err ? -1 : 0;
       }
       else
@@ -1394,16 +1456,16 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std:
       c.fd = fd;
       break;
     }
-    close(fd);
+    SockClose(fd);
   }
   freeaddrinfo(res);
-  if (c.fd < 0)
+  if (c.fd == kNoSock)
   {
     error = "cannot connect to " + u.host + ":" + std::to_string(u.port);
     return false;
   }
   int one = 1;
-  setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
   if (!u.https)
     return true;
 
@@ -1414,7 +1476,7 @@ bool ConnOpen(Conn& c, const UrlParts& u, int timeoutMs, bool verify, const std:
     error = ctx || caInfo.empty() ? "TLS initialisation failed" : caInfo;
     return false;
   }
-  SSL_set_fd(c.ssl, c.fd);
+  SSL_set_fd(c.ssl, static_cast<int>(c.fd));
   const bool ip = IsIpLiteral(u.host);
   if (!ip)
     SSL_set_tlsext_host_name(c.ssl, u.host.c_str());

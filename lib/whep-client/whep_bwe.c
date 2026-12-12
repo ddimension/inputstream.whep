@@ -17,6 +17,12 @@
 
 #include "whep_bwe.h"
 
+#if defined(_MSC_VER)
+#define WHEP_TLS __declspec(thread)
+#else
+#define WHEP_TLS __thread
+#endif
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -439,8 +445,8 @@ int
 whep_bwe_twcc(whep_bwe_t *b, int64_t now_us, const uint8_t *rtcp, size_t len,
               whep_bwe_sent_cb sent, void *opaque)
 {
-  static __thread bwe_pkt_t pk[BWE_MAXPKT];
-  static __thread bwe_pkt_t *ord[BWE_MAXPKT];
+  static WHEP_TLS bwe_pkt_t pk[BWE_MAXPKT];
+  static WHEP_TLS bwe_pkt_t *ord[BWE_MAXPKT];
   uint8_t status[BWE_MAXPKT];
   uint16_t base;
   int count, i, n = 0, nrecv = 0, pos, filled = 0, applied = 0, newest = -1;

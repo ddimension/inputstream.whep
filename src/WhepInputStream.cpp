@@ -143,7 +143,7 @@ bool KodiHttp(const tvheadend::whep::HttpRequest& rq, tvheadend::whep::HttpRespo
   if (!eff.empty())
     rs.effectiveUrl = eff[0];
   char buf[4096];
-  ssize_t n;
+  int64_t n;
   while ((n = f.Read(buf, sizeof(buf))) > 0 && rs.body.size() < (1u << 20))
     rs.body.append(buf, static_cast<size_t>(n));
   return true;
