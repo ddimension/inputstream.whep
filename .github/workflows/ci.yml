@@ -1,0 +1,130 @@
+# Builds inputstream.whep for Kodi 22 (Piers): Android armeabi-v7a (NDK r28c) as release artifact, plus a Linux x86_64
+# compile check of the addon and the host test tools. On a tag v* the Android zip is published as a GitHub Release.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ADDON: inputstream.whep
+  NDK_VERSION: 28.2.13676358   # r28c
+  XBMC_BRANCH: Piers
+
+jobs:
+  android:
+    name: Android armeabi-v7a
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: inputstream.whep
+
+      - name: Install NDK r28c
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+          echo "NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          grep Pkg.Revision "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties"
+
+      - name: Kodi headers (xbmc ${{ env.XBMC_BRANCH }})
+        run: git clone --depth 1 -b "$XBMC_BRANCH" https://github.com/xbmc/xbmc.git work/xbmc
+
+      - name: Cache OpenSSL + libdatachannel
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: work/deps/android-armv7
+          key: deps-android-armv7-ndk${{ env.NDK_VERSION }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/ci/gen-toolchain.sh', 'inputstream.whep/ci/patches/*') }}
+
+      - name: Build OpenSSL + libdatachannel
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: inputstream.whep/ci/build-deps.sh android-armv7
+
+      - name: Build the addon
+        run: inputstream.whep/ci/build-addon.sh "$ADDON" android-armv7
+
+      - name: Check the library
+        run: |
+          source work/dist/version.env
+          echo "version $ADDON_VERSION"
+          readelf -h work/dist/$ADDON/libinputstream.whep.so | grep -E 'Class|Machine'
+          readelf -A work/dist/$ADDON/libinputstream.whep.so | grep -i 'Tag_CPU_arch' || true
+          readelf -h work/dist/$ADDON/libinputstream.whep.so | grep -q 'Machine: *ARM'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inputstream.whep-android-armv7
+          path: work/dist/*.zip
+          if-no-files-found: error
+
+  host:
+    name: Linux x86_64 (compile check + tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: inputstream.whep
+
+      - name: Kodi headers (xbmc ${{ env.XBMC_BRANCH }})
+        run: git clone --depth 1 -b "$XBMC_BRANCH" https://github.com/xbmc/xbmc.git work/xbmc
+
+      - name: Cache OpenSSL + libdatachannel
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: work/deps/linux-x86_64
+          key: deps-linux-x86_64-${{ runner.os }}-${{ hashFiles('inputstream.whep/ci/build-deps.sh', 'inputstream.whep/ci/patches/*') }}
+
+      - name: Build OpenSSL + libdatachannel
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: inputstream.whep/ci/build-deps.sh linux-x86_64
+
+      - name: Build the addon
+        run: inputstream.whep/ci/build-addon.sh "$ADDON" linux-x86_64
+
+      - name: Build the host test tools
+        run: |
+          export WHEP_DEPS_PREFIX="$PWD/work/deps/linux-x86_64"
+          cmake -S inputstream.whep/tests -B work/build-tests
+          cmake --build work/build-tests -j"$(nproc)"
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, host]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: inputstream.whep-android-armv7
+          path: dist
+
+      - name: Check the tag against the addon version
+        run: |
+          zip=$(ls dist/*.zip)
+          ver=$(unzip -p "$zip" inputstream.whep/addon.xml | sed -n 's/^  version="\(.*\)"$/\1/p' | head -1)
+          echo "zip $zip, addon version $ver, tag $GITHUB_REF_NAME"
+          [ "v$ver" = "$GITHUB_REF_NAME" ] || { echo "tag does not match the addon version" >&2; exit 1; }
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+            --title "inputstream.whep ${GITHUB_REF_NAME#v} (Kodi 22, Android armeabi-v7a)" \
+            --notes "WHEP (WebRTC, RFC 9725) InputStream add-on for Kodi 22 (Piers), Android armeabi-v7a; also the playback engine of pvr.hts. Install from the ddimension Kodi repository (https://ddimension.github.io/kodi-repo/) or from zip."
+
+      - name: Notify the Kodi repository
+        env:
+          KODI_REPO_TOKEN: ${{ secrets.KODI_REPO_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$KODI_REPO_TOKEN" ]; then
+            echo "KODI_REPO_DISPATCH_TOKEN is not set: kodi-repo picks the release up with its hourly schedule"
+          else
+            GH_TOKEN=$KODI_REPO_TOKEN gh api repos/ddimension/kodi-repo/dispatches -f event_type=addon-released -f "client_payload[addon]=$ADDON"
+          fi
