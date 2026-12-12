@@ -2147,6 +2147,7 @@ bool WHEPTransport::OpenOnce(const std::string& firstChannel, std::string& error
   m_connected = false;
   m_dcOpen = false;
   m_lastRtpUs = 0;
+  m_srImplausibleLogged = false;
   m_gatherDone = false;
   m_failedEarly = false;
   m_srtpKnown = false;
@@ -6025,33 +6026,93 @@ bool WHEPTransport::Ready(Track& t, int64_t now)
   return t.haveSync && m_serverAnchors == 0 ? true : false;
 }
 
+// SR-derived wall time of the first unit of a track (NTP of the report + the RTP distance), 0: no report yet
+static int64_t SrTime0Impl(rtc::RtcpReceivingSession* rr, uint32_t firstTs, int clock)
+{
+  if (!rr)
+    return 0;
+  auto s = rr->getSyncTimestamps();
+  if (s.ntpTimestamp == 0)
+    return 0;
+  int64_t ntpUs = static_cast<int64_t>(s.ntpTimestamp >> 32) * 1000000 +
+                  static_cast<int64_t>(((s.ntpTimestamp & 0xffffffffull) * 1000000) >> 32);
+  int32_t dts = static_cast<int32_t>(firstTs - static_cast<uint32_t>(s.rtpTimestamp));
+  return ntpUs + static_cast<int64_t>(dts) * 1000000 / clock;
+}
+#define SrTime0(T) SrTime0Impl((T).rr.get(), (T).firstTs, (T).clock)
+
+// Sender reports of different tracks can carry unrelated NTP clocks (seen with a MediaMTX camera: video and audio
+// differed by ~165 s). Two tracks of one session are in sync only if (SR time - arrival time) of their first units
+// agrees; if it differs by more than kSrPlausibleUs the reports are distrusted and the tracks are aligned by their
+// arrival times instead.
+static const int64_t kSrPlausibleUs = 3000000;
+
 bool WHEPTransport::EnsureSync(Track& t, int64_t now)
 {
   if (t.haveSync)
     return true;
   if (!t.haveTs)
     return false;
-  rtc::RtcpReceivingSession::SyncTimestamps s{0, 0};
-  if (t.rr)
-    s = t.rr->getSyncTimestamps();
-  int64_t tus;
-  if (s.ntpTimestamp != 0)
+  const char* name = t.type == StreamType::Video ? "video" : "audio";
+  int64_t tus = SrTime0(t);
+  const bool timedOut = now - t.firstArrival > int64_t(m_cfg.srWaitMs) * 1000;
+  if (tus != 0)
   {
-    int64_t ntpUs = static_cast<int64_t>(s.ntpTimestamp >> 32) * 1000000 +
-                    static_cast<int64_t>(((s.ntpTimestamp & 0xffffffffull) * 1000000) >> 32);
-    int32_t dts = static_cast<int32_t>(t.firstTs - static_cast<uint32_t>(s.rtpTimestamp));
-    tus = ntpUs + static_cast<int64_t>(dts) * 1000000 / t.clock;
-    t.syncSrc = "RTCP SR";
-    Log(LOG_INFO, std::string(t.type == StreamType::Video ? "video" : "audio") +
-                      " time base from RTCP sender report after " +
-                      std::to_string((now - t.firstArrival) / 1000) + " ms");
+    const int64_t offT = tus - t.firstArrival; // SR clock minus the local monotonic clock
+    bool implausible = false;
+    bool haveRef = false;
+    int64_t refOff = 0; // the domain of a peer which is already running
+    for (Track* o : AllTracks())
+    {
+      if (o == &t || !o->haveTs)
+        continue;
+      if (o->haveSync)
+      {
+        if (std::string(o->syncSrc) == "RTCP SR")
+        {
+          haveRef = true;
+          refOff = o->t0us - o->firstArrival;
+          if (std::llabs(offT - refOff) > kSrPlausibleUs)
+            implausible = true;
+        }
+        else if (std::string(o->syncSrc) == "arrival (SR implausible)")
+          implausible = true;
+        continue;
+      }
+      // a peer which got packets but no report yet: wait for it (bounded by the SR wait)
+      int64_t so = SrTime0(*o);
+      if (so == 0)
+      {
+        if (!timedOut)
+          return false;
+      }
+      else if (std::llabs((so - o->firstArrival) - offT) > kSrPlausibleUs)
+        implausible = true;
+    }
+    if (implausible)
+    {
+      if (!m_srImplausibleLogged)
+      {
+        m_srImplausibleLogged = true;
+        Log(LOG_WARN, "RTCP sender reports of the tracks disagree by more than " + std::to_string(kSrPlausibleUs / 1000000) +
+                          " s: distrusting them, tracks aligned by arrival time");
+      }
+      // continue in the domain of a running peer, else in the arrival clock
+      tus = haveRef ? t.firstArrival + refOff : t.firstArrival;
+      t.syncSrc = "arrival (SR implausible)";
+    }
+    else
+    {
+      t.syncSrc = "RTCP SR";
+      Log(LOG_INFO, std::string(name) + " time base from RTCP sender report after " +
+                        std::to_string((now - t.firstArrival) / 1000) + " ms");
+    }
   }
-  else if (now - t.firstArrival > int64_t(m_cfg.srWaitMs) * 1000)
+  else if (timedOut)
   {
     tus = t.firstArrival;
     t.syncSrc = "arrival (NO SR)";
-    Log(LOG_WARN, std::string(t.type == StreamType::Video ? "video" : "audio") +
-                      " time base from arrival time (no RTCP sender report in time): A/V sync not guaranteed");
+    Log(LOG_WARN, std::string(name) + " time base from arrival time (no RTCP sender report in time): A/V sync not guaranteed");
   }
   else
     return false;

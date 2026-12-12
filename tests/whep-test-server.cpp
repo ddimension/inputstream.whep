@@ -56,6 +56,7 @@ struct Opts
   int port = 8890;
   std::string path = "/whep/test", bearer, linkIce, video = "h264", audio = "opus", obu;
   bool noSsrc = false;
+  int srSkewAudio = 0; ///< seconds added to the NTP time of the audio sender reports (camera with a wrong audio SR clock)
   bool redirect = false, absLocation = false, trickle = false, noOptions = false, noLocation = false;
   int rtpVideo = 5004, rtpAudio = 5006, fps = 25;
 } O;
@@ -194,6 +195,8 @@ static void SendReports()
       if (!f || !f->open || !f->pktCount)
         continue;
       auto nowUs = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
+      if (f == g_fa)
+        nowUs += static_cast<int64_t>(O.srSkewAudio) * 1000000;
       uint64_t ntp = (static_cast<uint64_t>(nowUs / 1000000 + 2208988800ull) << 32) |
                      static_cast<uint64_t>((nowUs % 1000000) * 4294.967296);
       int64_t sinceUs = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count() - f->lastArrivalUs;
@@ -611,6 +614,7 @@ int main(int argc, char** argv)
     else if (a == "--trickle") O.trickle = true;
     else if (a == "--no-options") O.noOptions = true;
     else if (a == "--no-ssrc") O.noSsrc = true;
+    else if (a == "--sr-skew-audio") O.srSkewAudio = atoi(nx().c_str());
     else if (a == "--link-ice") O.linkIce = nx();
     else if (a == "--video") O.video = Lower(nx());
     else if (a == "--audio") O.audio = Lower(nx());

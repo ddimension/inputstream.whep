@@ -457,6 +457,7 @@ private:
   std::string m_sessionPath; ///< tvheadend: path of the session; generic: absolute URL of the WHEP resource
   std::string m_etag; ///< generic: ETag of the resource (If-Match of the trickle PATCH)
   std::string m_lastUrl; ///< URL the last HTTP exchange ended at (after redirects), base of a relative Location
+  bool m_srImplausibleLogged = false; ///< the RTCP SR plausibility warning is logged once per session
   std::atomic<bool> m_trickleOn{false};
   std::atomic<bool> m_serverTrickle{false}; ///< OPTIONS: Accept-Patch lists application/trickle-ice-sdpfrag
   std::vector<std::string> m_linkIce; ///< ICE servers of the Link headers (rel="ice-server")
