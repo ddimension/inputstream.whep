@@ -10,7 +10,17 @@
 
 #include <kodi/AddonBase.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 namespace
 {
@@ -18,14 +28,22 @@ namespace
 // pthread key destructors (thread-local state) on Kodi's player threads; when Kodi unloads the addon after a
 // playback, those threads exit later and would call destructors in unmapped code (SIGSEGV in
 // pthread_key_clean_all, seen on the Fire TV). RTLD_NODELETE is supported by glibc and Android bionic.
+// On Windows the module is pinned (GET_MODULE_HANDLE_EX_FLAG_PIN) for the same reason (fiber local storage
+// destructors, thread exit callbacks).
 void PinSelf()
 {
   static bool pinned = false;
   if (pinned)
     return;
+#ifdef _WIN32
+  HMODULE mod = nullptr;
+  pinned = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                              reinterpret_cast<LPCWSTR>(&PinSelf), &mod) != 0;
+#else
   Dl_info info{};
   if (dladdr(reinterpret_cast<void*>(&PinSelf), &info) && info.dli_fname)
     pinned = dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE) != nullptr;
+#endif
 }
 } // namespace
 
