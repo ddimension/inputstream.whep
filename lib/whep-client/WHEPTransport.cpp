@@ -6619,8 +6619,6 @@ void WHEPTransport::FinishVideoUnit(Track& t, OutBox& out, int64_t now)
   if (key)
   {
     st.keyframes++;
-    if (t.codec == Codec::Av1)
-      e.extradata = m_videoInfo.extradata;
     e.width = m_videoInfo.width;
     e.height = m_videoInfo.height;
     e.sarNum = m_videoInfo.sarNum;
@@ -6655,6 +6653,7 @@ void WHEPTransport::FinishVideoUnit(Track& t, OutBox& out, int64_t now)
       m_videoInfo.extradata.insert(m_videoInfo.extradata.end(), kStart, kStart + 4);
       m_videoInfo.extradata.insert(m_videoInfo.extradata.end(), m_videoInfo.pps.begin(), m_videoInfo.pps.end());
     }
+    e.extradata = m_videoInfo.extradata;
   }
   else if (t.auType == 'B')
     st.bframes++;

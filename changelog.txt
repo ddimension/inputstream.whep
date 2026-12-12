@@ -1,3 +1,7 @@
+v1.8.1
+- Pass the H.264/H.265 parameter sets to Kodi as extradata, so Android
+  (MediaCodec) opens the video of WHEP recordings and other sources
+
 v1.8.0
 - Review fixes (robustness, security). One time base per session: audio and video are always in the same clock domain; without RTCP sender reports on every track both use arrival time until all tracks have one, then they switch together (a late report of one track no longer leaves the other in a different domain; the late-report recovery works)
 - RFC 3550 A.1 receive resynchronisation: a restarted sender (new SSRC, sequence number jump in either direction) is taken over after 3 consecutive packets instead of stalling for up to 65k packets; only payload types of the answer lock an SSRC (RTX / FEC cannot)
